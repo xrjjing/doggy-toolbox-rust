@@ -1,0 +1,26 @@
+name: 打包 macOS 应用
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 准备 Rust 稳定版
+        run: rustup default stable
+      - name: 构建并打包
+        run: bash scripts/package-macos.sh "$RUNNER_TEMP/doggy-package"
+      - name: 上传应用包
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/doggy-package/doggy-toolbox-macos-arm64.zip
+          if-no-files-found: error
+          archive: false

@@ -74,6 +74,18 @@ pub fn list_models(provider: &str) -> mpsc::Receiver<Result<Vec<String>, String>
     rx
 }
 
+/// 从应用包内加载运行时；开发构建仍使用源码目录与 PATH 中的 Node.js。
+fn sdk_paths(executable: &Path) -> (PathBuf, PathBuf) {
+    if let Some(macos) = executable.parent().filter(|p| p.ends_with("Contents/MacOS")) {
+        let resources = macos.with_file_name("Resources");
+        return (resources.join("node"), resources.join("sdk/bridge.mjs"));
+    }
+    (
+        PathBuf::from("node"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs"),
+    )
+}
+
 impl Run {
     #[cfg(test)]
     pub fn start(provider: &str, model: &str, prompt: &str, cwd: &str) -> Result<Self, String> {
@@ -111,7 +123,9 @@ impl Run {
 
     /// 只通过管道传递用户输入，避免出现在命令行参数。读取和写入都不占用界面线程。
     fn spawn(mut request: serde_json::Value, cwd: &str) -> Result<Self, String> {
-        let mut command = Command::new("node");
+        let executable = std::env::current_exe().map_err(|_| "无法定位应用程序")?;
+        let (node, bridge) = sdk_paths(&executable);
+        let mut command = Command::new(node);
         command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
         let sandbox = if request["action"] == "list_models" {
             None
@@ -120,9 +134,8 @@ impl Run {
             request["sandbox"] = serde_json::json!(dir.path());
             Some(dir)
         };
-        let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs");
         command
-            .arg(sdk)
+            .arg(bridge)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -255,6 +268,19 @@ impl Drop for Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_runtime_follows_app_location() {
+        let app = Path::new("试用目录/狗狗百宝箱.app/Contents");
+        assert_eq!(
+            sdk_paths(&app.join("MacOS/doggy-toolbox")),
+            (app.join("Resources/node"), app.join("Resources/sdk/bridge.mjs"))
+        );
+        assert_eq!(
+            sdk_paths(Path::new("target/debug/doggy-toolbox")),
+            (PathBuf::from("node"), Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs"))
+        );
+    }
 
     #[test]
     #[ignore = "使用临时 HOME、本机 SDK 和回环 HTTP 服务核查鉴权、图片与审批"]
