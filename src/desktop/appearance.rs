@@ -718,6 +718,60 @@ fn graphite_dark_palette_uses_translucent_sidebar_and_thin_card_edge() {
     assert!(frosted_border(light_glass).a >= 0.86, "浅色高透卡片仍需清晰边框");
 }
 
+/// 偏好设置松林配色：点击卡片应即时生效、落库，切换后窗口背景像素随选色变化。
+#[cfg(test)]
+#[test]
+fn settings_pine_palette_click_applies_and_persists() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionRequest, TreeId}};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.navigate(&db, "settings");
+    let mut ctx = Context::new(app.themes().0);
+    let mut window = Window::new(db, app);
+    let mut screen = Offscreen::new(1220., 1600., 1.).unwrap();
+    for _ in 0..2 { ctx.frame(&mut screen, &mut window); }
+    let click = |ctx: &mut Context, window: &mut Window, screen: &mut Offscreen, label: &str| {
+        let tree = ctx.accessibility();
+        let id = tree.nodes.iter().find(|(_, n)| n.role() == cpui::accesskit::Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("未找到按钮 {label}")).0;
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+        }));
+        for _ in 0..2 { ctx.frame(screen, window); }
+    };
+    let rgb = |c: Color| (
+        (c.r * 255.).round() as u8,
+        (c.g * 255.).round() as u8,
+        (c.b * 255.).round() as u8,
+    );
+
+    click(&mut ctx, &mut window, &mut screen, "樱花");
+    assert_eq!(window.app.prefs.theme, 2);
+    let persisted = store::get::<Preferences>(&window.db, "desktop").unwrap();
+    assert_eq!(persisted.theme, 2, "松林配色点击后应写入 desktop 偏好");
+    let (light, dark) = window.app.themes();
+    assert_eq!(rgb(light.accent), (0xc2, 0x1e, 0x5b));
+    assert_eq!(rgb(dark.accent), (0xff, 0x8a, 0xb6));
+    let pink_px = screen.snapshot().pixels[300 * 1220 + 4];
+    let [_, pr, pg, pb] = pink_px.to_be_bytes();
+
+    click(&mut ctx, &mut window, &mut screen, "薄荷");
+    assert_eq!(window.app.prefs.theme, 8);
+    let persisted = store::get::<Preferences>(&window.db, "desktop").unwrap();
+    assert_eq!(persisted.theme, 8, "再次切换松林配色应更新持久化");
+    let teal_px = screen.snapshot().pixels[300 * 1220 + 4];
+    let [_, tr, tg, tb] = teal_px.to_be_bytes();
+    assert_ne!((pr, pg, pb), (tr, tg, tb), "切换松林配色后实际窗口背景应变化");
+    assert!(pr > pg, "樱花浅色背景下窗口侧栏应偏暖粉，实际 RGB=({pr},{pg},{pb})");
+    assert!(tg > tr, "薄荷浅色背景下窗口侧栏应偏青绿，实际 RGB=({tr},{tg},{tb})");
+
+    let expected_light = Color::hex(0x007368);
+    assert_eq!(rgb(window.app.themes().0.accent), rgb(expected_light));
+    let reloaded = Desktop::load(&window.db, ":memory:".into()).unwrap();
+    assert_eq!(reloaded.prefs.theme, 8, "重新加载后应保持所选松林配色");
+}
+
 /// 未选自定义壁纸时也要能调节内置壁纸的强度与模糊。
 #[cfg(test)]
 #[test]

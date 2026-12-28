@@ -125,28 +125,33 @@ impl Palette {
                 highlight: Color::hex(0x9ca4ac).alpha(0.28),
             },
             (SceneKind::PineForest, false) => Self {
+                // 明暗背景都按选中强调色着色，保留浅色纸面与深色墨底的明度层级。
                 bg: [
-                    Color::hex(0xe8f1ec).mix(accent, 0.03),
-                    Color::hex(0xe0ece6).mix(accent, 0.04),
-                    Color::hex(0xd7e6df).mix(accent, 0.05),
+                    Color::hex(0xf5f7f6).mix(accent, 0.13),
+                    Color::hex(0xeef2f0).mix(accent, 0.15),
+                    Color::hex(0xe6ece9).mix(accent, 0.17),
                 ],
-                accent_elem: Color::hex(0x88ab9b),
-                far_layer: Color::hex(0xd4e4dc).alpha(0.82),
-                mid_layer: Color::hex(0xe2eee8).alpha(0.86),
-                near_layer: Color::hex(0xf4f8f6).alpha(0.92),
-                detail_far: Color::hex(0x88a899).alpha(0.42),
-                detail_near: Color::hex(0x5e8373).alpha(0.52),
+                accent_elem: Color::hex(0x9aa8a2).mix(accent, 0.45),
+                far_layer: Color::hex(0xcbd8d2).mix(accent, 0.25).alpha(0.82),
+                mid_layer: Color::hex(0xdbe6e1).mix(accent, 0.20).alpha(0.86),
+                near_layer: Color::hex(0xf8faf9).mix(accent, 0.10).alpha(0.92),
+                detail_far: Color::hex(0x95a8a1).mix(accent, 0.35).alpha(0.42),
+                detail_near: Color::hex(0x627871).mix(accent, 0.40).alpha(0.52),
                 highlight: Color::hex(0xffffff).alpha(0.86),
             },
             (SceneKind::PineForest, true) => Self {
-                bg: [Color::hex(0x111213), Color::hex(0x151718), Color::hex(0x191c1d)],
-                accent_elem: Color::hex(0xcfd8d3),
-                far_layer: Color::hex(0x1e2321).alpha(0.80),
-                mid_layer: Color::hex(0x232927).alpha(0.86),
-                near_layer: Color::hex(0x181c1a).alpha(0.92),
-                detail_far: Color::hex(0x2a332f).alpha(0.72),
-                detail_near: Color::hex(0x34423c).alpha(0.78),
-                highlight: Color::hex(0x6b7c74).alpha(0.28),
+                bg: [
+                    Color::hex(0x121314).mix(accent, 0.15),
+                    Color::hex(0x17191a).mix(accent, 0.17),
+                    Color::hex(0x1c1f20).mix(accent, 0.19),
+                ],
+                accent_elem: Color::hex(0xc4cfca).mix(accent, 0.40),
+                far_layer: Color::hex(0x1e2321).mix(accent, 0.12).alpha(0.80),
+                mid_layer: Color::hex(0x232927).mix(accent, 0.14).alpha(0.86),
+                near_layer: Color::hex(0x181c1a).mix(accent, 0.14).alpha(0.92),
+                detail_far: Color::hex(0x2a332f).mix(accent, 0.16).alpha(0.72),
+                detail_near: Color::hex(0x34423c).mix(accent, 0.18).alpha(0.78),
+                highlight: Color::hex(0x6b7c74).mix(accent, 0.35).alpha(0.28),
             },
         }
     }
@@ -1173,6 +1178,132 @@ mod tests {
         );
     }
 
+    fn backdrop_top_pixel(bitmap: &Bitmap) -> [f32; 3] {
+        let idx = (20 * 960 + 480) * 4;
+        let px = &bitmap.rgba()[idx..idx + 3];
+        [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])]
+    }
+
+    fn chroma_cosine(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let center = |v: [f32; 3]| {
+            let mean = (v[0] + v[1] + v[2]) / 3.0;
+            [v[0] - mean, v[1] - mean, v[2] - mean]
+        };
+        let (a, b) = (center(a), center(b));
+        let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        dot / (norm(a) * norm(b)).max(f32::EPSILON)
+    }
+
+    #[test]
+    fn pine_palette_backgrounds_follow_selected_accent_in_light_and_dark() {
+        let mut dark_bgs = Vec::new();
+        for id in [2usize, 3, 4, 5, 6, 7, 8] {
+            for dark in [false, true] {
+                let accent = accent_of(id, dark);
+                let accent_rgb = [accent.r * 255., accent.g * 255., accent.b * 255.];
+                let bmp = render_bitmap(id, dark, accent, false, false);
+                assert_eq!(bmp.size(), (960, 640));
+                let bg = backdrop_top_pixel(&bmp);
+                let spread = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
+                assert!(
+                    spread >= 10.,
+                    "主题 {id}(dark={dark}) 松林背景应明显带选中色，实际 RGB={bg:?}"
+                );
+                assert!(
+                    chroma_cosine(bg, accent_rgb) >= 0.85,
+                    "主题 {id}(dark={dark}) 松林背景色相应匹配选色，实际 RGB={bg:?} 选色={accent_rgb:?}"
+                );
+
+                // 底部仍是可辨识的剪纸松林层，不是单色平铺。
+                let band = &bmp.rgba()[(640 - 58) * 960 * 4..];
+                let jump = band
+                    .chunks_exact(4)
+                    .zip(band.chunks_exact(4).skip(1))
+                    .map(|(a, b)| {
+                        i32::from(a[0].abs_diff(b[0]))
+                            .max(i32::from(a[1].abs_diff(b[1])))
+                            .max(i32::from(a[2].abs_diff(b[2])))
+                    })
+                    .max()
+                    .unwrap_or(0);
+                assert!(jump >= 12, "主题 {id}(dark={dark}) 应保留剪纸层轮廓，实际跳变={jump}");
+                if dark {
+                    dark_bgs.push((id, bg));
+                }
+            }
+        }
+        let pink = dark_bgs.iter().find(|(id, _)| *id == 2).unwrap().1;
+        let teal = dark_bgs.iter().find(|(id, _)| *id == 8).unwrap().1;
+        assert!(pink[0] > pink[1], "樱花深色背景应偏暖粉，实际 RGB={pink:?}");
+        assert!(teal[1] > teal[0], "薄荷深色背景应偏青绿，实际 RGB={teal:?}");
+        assert_ne!(pink, teal, "不同松林配色在深色模式下应渲染出不同背景");
+    }
+
+    #[test]
+    fn pine_palette_switch_updates_cached_backdrop_and_restores_on_return() {
+        struct Probe {
+            index: usize,
+        }
+        impl cpui::App for Probe {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let theme = cpui::Theme::light().with_accent(accent_of(self.index, false));
+                ui.with_theme(theme, |ui| {
+                    let background = ui.theme().background;
+                    ui.column().fill().bg(background).children(|ui| {
+                        paint(
+                            ui,
+                            self.index,
+                            false,
+                            false,
+                            None,
+                            Backdrop {
+                                custom: None,
+                                strength: 100,
+                                blur: 0,
+                                viewport: (320., 200.),
+                            },
+                        );
+                    });
+                });
+            }
+        }
+        let mut target = cpui::Offscreen::new(320., 200., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut probe = Probe { index: 2 };
+        let sample = |target: &cpui::Offscreen| {
+            let [_, r, g, b] = target.snapshot().pixels[30 * 320 + 160].to_be_bytes();
+            [r, g, b]
+        };
+        for _ in 0..2 { ctx.frame(&mut target, &mut probe); }
+        let pink = sample(&target);
+        assert!(pink[0] > pink[1], "樱花配色应渲染暖粉背景，实际 RGB={pink:?}");
+
+        probe.index = 8;
+        for _ in 0..2 { ctx.frame(&mut target, &mut probe); }
+        let teal = sample(&target);
+        assert!(teal[1] > teal[0], "薄荷配色应渲染青绿背景，实际 RGB={teal:?}");
+        assert_ne!(pink, teal);
+
+        probe.index = 2;
+        for _ in 0..2 { ctx.frame(&mut target, &mut probe); }
+        assert_eq!(sample(&target), pink, "切回原配色应命中缓存并还原同一背景");
+    }
+
+    #[test]
+    fn time_mode_sky_background_still_overrides_pine_accent_tint() {
+        let sky = Sky::now();
+        let pink = render_bitmap_sized(2, sky.dark, accent_of(2, sky.dark), false, false, (960., 640.), Some(sky));
+        let amber = render_bitmap_sized(5, sky.dark, accent_of(5, sky.dark), false, false, (960., 640.), Some(sky));
+        assert_eq!(
+            backdrop_top_pixel(&pink),
+            backdrop_top_pixel(&amber),
+            "时间模式背景应由天色决定，不被松林选色覆盖"
+        );
+        let plain = render_bitmap(2, sky.dark, accent_of(2, sky.dark), false, false);
+        assert_ne!(backdrop_top_pixel(&pink), backdrop_top_pixel(&plain));
+    }
+
     #[test]
     fn five_scenes_preview_dark_neutral_and_pets_distinct() {
         let distinct_ids = [0usize, 1, 3, 9, 10];
@@ -1188,12 +1319,21 @@ mod tests {
             assert_eq!(pv_d.size(), (280, 140));
             assert_ne!(pv_l.rgba(), pv_d.rgba(), "主题 {id} 浅深预览应有明显区分");
 
-            // 暗色大底中性偏黑检查：不能染蓝（B - R <= 10 且低亮度）
+            // 暗色大底中性偏黑检查：不能染蓝（B - R <= 10 且低亮度）；松林配色按选色着色。
             let dark_bmp = render_bitmap(id, true, accent_of(id, true), false, false);
             let px = &dark_bmp.rgba()[((120 * 960 + 480) * 4)..][..4];
             let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
-            assert!(r < 42 && g < 42 && b < 46, "主题 {id} 暗色大底应偏黑，实际 RGB=({r},{g},{b})");
-            assert!(b - r <= 10, "主题 {id} 暗色大底不可染蓝，实际 RGB=({r},{g},{b})");
+            if matches!(SceneKind::from_theme(id), SceneKind::PineForest) {
+                let accent = accent_of(id, true);
+                let accent_rgb = [accent.r * 255., accent.g * 255., accent.b * 255.];
+                assert!(
+                    chroma_cosine([r as f32, g as f32, b as f32], accent_rgb) >= 0.85,
+                    "主题 {id} 松林暗色大底应匹配选色，实际 RGB=({r},{g},{b})"
+                );
+            } else {
+                assert!(r < 42 && g < 42 && b < 46, "主题 {id} 暗色大底应偏黑，实际 RGB=({r},{g},{b})");
+                assert!(b - r <= 10, "主题 {id} 暗色大底不可染蓝，实际 RGB=({r},{g},{b})");
+            }
         }
 
         // 两两场景在底部 58px 可见带内像素差异明显
