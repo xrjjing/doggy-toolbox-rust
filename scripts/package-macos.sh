@@ -11,33 +11,23 @@ out=$(cd "$1" && pwd -P)
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
 
-node_dist=node-v24.24.0-darwin-arm64
-node_sha=b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960
-archive="$out/$node_dist.tar.xz"
-curl --fail --silent --show-error --location --retry 2 --max-time 120 \
-    "https://nodejs.org/dist/v24.24.0/$node_dist.tar.xz" -o "$archive"
-printf '%s  %s\n' "$node_sha" "$archive" | shasum -a 256 -c -
-tar -xf "$archive" -C "$out"
-node_home="$out/$node_dist"
-
 app="$out/狗狗百宝箱.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 sdk="$resources/sdk"
 mkdir -p "$contents/MacOS" "$sdk"
-cp "$node_home/bin/node" "$resources/node"
-cp "$node_home/LICENSE" "$resources/Node-LICENSE"
 cp LICENSE "$resources/LICENSE"
-cp sdk/{bridge.mjs,permissions.mjs,package.json,package-lock.json} "$sdk/"
-
-# 仅替换锁文件中的镜像主机，版本与完整性校验照旧。
-"$resources/node" "$node_home/lib/node_modules/npm/bin/npm-cli.js" \
-    --prefix "$sdk" --userconfig "$out/user.npmrc" --globalconfig "$out/global.npmrc" ci \
-    --omit=dev --ignore-scripts --no-audit --no-fund \
-    --registry=https://registry.npmjs.org --replace-registry-host=registry.npmmirror.com
-"$resources/node" --check "$sdk/bridge.mjs"
-test -x "$sdk/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude"
-test -x "$sdk/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"
+# 包内只带自有桥接脚本，Node、依赖包和本机 Agent 可执行文件都不随包分发。
+for script in sdk/*.mjs; do
+    case "$script" in
+        *.test.mjs) continue ;;
+    esac
+    cp "$script" "$sdk/"
+done
+test -f "$sdk/bridge.mjs"
+test -f "$sdk/permissions.mjs"
+test -z "$(find "$sdk" -mindepth 1 ! -name '*.mjs')"
+test -z "$(find "$sdk" -name '*.test.mjs')"
 
 cargo build --locked --release --jobs 2 --target-dir "$root/target" --bin doggy-toolbox
 cp "$root/target/release/doggy-toolbox" "$contents/MacOS/"
