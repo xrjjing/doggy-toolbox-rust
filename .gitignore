@@ -1,0 +1,10 @@
+/target/
+/sdk/node_modules/
+.DS_Store
+*.db
+*.db-*
+usage-cache.json
+.usage-cache-*
+doggy-backup-*.json
+.env
+.env.local

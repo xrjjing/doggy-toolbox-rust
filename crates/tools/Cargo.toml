@@ -1,0 +1,29 @@
+[package]
+name = "doggy-tools"
+version = "0.1.0"
+edition = "2024"
+description = "狗狗百宝箱工具台：全部工具算法、CPUI 界面与测试"
+
+[dependencies]
+cpui = { version = "=0.4.3", features = ["png", "jpeg", "webp"] }
+cpui-render = "=0.4.3"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+des = "0.8"
+cipher = "0.4"
+rsa = { version = "0.9", features = ["pem", "sha2"] }
+rand = "0.8"
+base64 = "0.22"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+url = "2"
+ureq = { version = "2.12.1", default-features = false, features = ["native-tls", "gzip"] }
+native-tls = "0.2"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "native-tls"] }
+gif = { version = "0.13", default-features = false, features = ["std"] }
+resvg = { version = "0.45", default-features = false }

@@ -1,0 +1,19 @@
+[package]
+name = "doggy-library"
+version = "0.1.0"
+edition = "2024"
+description = "狗狗百宝箱独立资料库：命令、凭证、Prompt 模板与 HTTP 集合（CPUI 界面 + SQLite 文档存储）"
+
+[dependencies]
+cpui = "=0.4.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+base64 = "0.22"
+aes-gcm = "0.10"
+ureq = { version = "2.12.1", default-features = false, features = ["native-tls", "gzip"] }
+native-tls = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
