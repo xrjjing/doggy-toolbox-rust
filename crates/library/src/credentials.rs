@@ -933,6 +933,8 @@ pub(crate) struct CredentialsUi {
     pub show_import: bool,
     pub import_text: String,
     pub status: Option<(bool, String)>,
+    /// 列表中当前展开明文密码的凭证 id；同一时刻只允许一条展开。
+    pub revealed_id: Option<String>,
 }
 
 impl Default for CredentialsUi {
@@ -944,6 +946,7 @@ impl Default for CredentialsUi {
             show_import: false,
             import_text: String::new(),
             status: None,
+            revealed_id: None,
         }
     }
 }
@@ -952,6 +955,7 @@ impl CredentialsUi {
     pub fn load_draft(&mut self, state: &CredentialsState, id: &str) {
         if let Some(item) = state.find(id) {
             self.selected_id = Some(item.id.clone());
+            self.revealed_id = None;
             self.draft = CredentialDraft {
                 id: Some(item.id.clone()),
                 service: item.service.clone(),
@@ -967,6 +971,7 @@ impl CredentialsUi {
 
     pub fn start_new(&mut self) {
         self.selected_id = None;
+        self.revealed_id = None;
         self.draft = CredentialDraft::default();
         self.editing = true;
     }
@@ -1008,6 +1013,15 @@ pub(crate) fn render(
     view: &mut CredentialsUi,
     db: &Connection,
 ) {
+    // 页面级 transient 标记：离开凭证页后 cpui 会回收 local，返回时自动收起已展开的密码。
+    let continued = ui.local_mut(("credentials-reveal-session",), || false, |seen| {
+        let continued = *seen;
+        *seen = true;
+        continued
+    });
+    if !continued {
+        view.revealed_id = None;
+    }
     let total = state.credentials.len();
     ui.column().w_fill().gap(12).children(|ui| {
         // 宿主 header 已显示「凭证管理」标题，页面只保留摘要与主次操作。
@@ -1069,6 +1083,7 @@ pub(crate) fn render(
         let mut edit_id: Option<String> = None;
         let mut delete_id: Option<String> = None;
         let mut credential_drop: Option<(String, String)> = None;
+        let mut reveal_toggle: Option<String> = None;
         ui.column().w_fill().gap(8).children(|ui| {
             if items.is_empty() {
                 ui_kit::empty_state(
@@ -1107,15 +1122,33 @@ pub(crate) fn render(
                         if !item.account.is_empty() {
                             ui.text(format!("账号：{}", item.account)).text_sm();
                         }
-                        ui.text(if item.locked {
-                            format!("密码：外部编码（{}），本机未解密", item.locked_encoding)
+                        if item.locked {
+                            ui.text(format!("密码：外部编码（{}），本机未解密", item.locked_encoding))
+                                .text_sm()
+                                .muted();
                         } else if item.password.is_empty() {
-                            "密码：未设置".to_string()
+                            ui.text("密码：未设置").text_sm().muted();
                         } else {
-                            "密码：••••••（已隐藏）".to_string()
-                        })
-                        .text_sm()
-                        .muted();
+                            let revealed = view.revealed_id.as_deref() == Some(item.id.as_str());
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(if revealed {
+                                    format!("密码：{}", item.password)
+                                } else {
+                                    "密码：••••••（已隐藏）".to_string()
+                                })
+                                .text_sm()
+                                .muted();
+                                ui.spacer();
+                                if ui
+                                    .button(if revealed { "隐藏密码" } else { "显示密码" })
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    reveal_toggle = Some(item.id.clone());
+                                }
+                            });
+                        }
                         for line in &item.extra {
                             ui.text(format!("备注：{line}")).text_sm().muted();
                         }
@@ -1135,6 +1168,13 @@ pub(crate) fn render(
             }
         });
 
+        if let Some(id) = reveal_toggle {
+            view.revealed_id = if view.revealed_id.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id)
+            };
+        }
         if let Some((source_id, target_id)) = credential_drop {
             if reorder_credentials_and_persist(state, view, db, &source_id, &target_id) {
                 view.status = Some((true, "已调整凭证顺序".to_string()));
@@ -1147,6 +1187,9 @@ pub(crate) fn render(
             let before = state.clone();
             if state.delete_credential(&id) {
                 if persist_credentials(state, view, db, before) {
+                    if view.revealed_id.as_deref() == Some(id.as_str()) {
+                        view.revealed_id = None;
+                    }
                     if view.draft.id.as_deref() == Some(id.as_str()) {
                         view.editing = false;
                         view.selected_id = None;
@@ -1157,44 +1200,53 @@ pub(crate) fn render(
         }
 
         if view.editing {
+            let editor_key = ("library", "credential-editor");
+            if !ui.is_dialog_open(editor_key) {
+                ui.open_dialog(editor_key);
+            }
             let mut save = false;
             let mut cancel = false;
-            ui_kit::panel(ui).children(|ui| {
-                ui.text(if view.draft.id.is_some() {
+            ui.dialog(editor_key)
+                .title(if view.draft.id.is_some() {
                     "编辑凭证"
                 } else {
                     "新建凭证"
                 })
-                .font_semibold();
-                ui.text("服务名称").text_sm().muted();
-                ui.text_input(&mut view.draft.service).placeholder("例如：公司 VPN");
-                ui.text("地址").text_sm().muted();
-                ui.text_input(&mut view.draft.url).placeholder("https://example.com");
-                ui.text("账号").text_sm().muted();
-                ui.text_input(&mut view.draft.account).placeholder("登录账号");
-                ui.text("密码").text_sm().muted();
-                if view.draft.locked {
-                    ui.alert("该凭证使用外部编码（electron-safe-storage），本机无法解密；删除后重建可改为本地可编辑凭证。")
-                        .warning();
-                } else {
-                    ui.text_input(&mut view.draft.password)
-                        .password()
-                        .revealable()
-                        .placeholder("输入或粘贴密码");
-                }
-                ui.text("备注（每行一条）").text_sm().muted();
-                ui.textarea(&mut view.draft.extra)
-                    .multiline(3)
-                    .placeholder("例如：两步验证绑定手机");
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("保存凭证").primary().clicked() {
-                        save = true;
-                    }
-                    if ui.button("取消").outline().clicked() {
-                        cancel = true;
-                    }
+                .children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        if let Some((false, message)) = view.status.clone() {
+                            ui.alert(message).danger();
+                        }
+                        ui.text("服务名称").text_sm().muted();
+                        ui.text_input(&mut view.draft.service).placeholder("例如：公司 VPN");
+                        ui.text("地址").text_sm().muted();
+                        ui.text_input(&mut view.draft.url).placeholder("https://example.com");
+                        ui.text("账号").text_sm().muted();
+                        ui.text_input(&mut view.draft.account).placeholder("登录账号");
+                        ui.text("密码").text_sm().muted();
+                        if view.draft.locked {
+                            ui.alert("该凭证使用外部编码（electron-safe-storage），本机无法解密；删除后重建可改为本地可编辑凭证。")
+                                .warning();
+                        } else {
+                            ui.text_input(&mut view.draft.password)
+                                .password()
+                                .revealable()
+                                .placeholder("输入或粘贴密码");
+                        }
+                        ui.text("备注（每行一条）").text_sm().muted();
+                        ui.textarea(&mut view.draft.extra)
+                            .multiline(3)
+                            .placeholder("例如：两步验证绑定手机");
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("保存凭证").primary().clicked() {
+                                save = true;
+                            }
+                            if ui.button("取消").outline().clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
                 });
-            });
             if save {
                 let draft = view.draft.clone();
                 let before = state.clone();
@@ -1202,13 +1254,18 @@ pub(crate) fn render(
                     Ok(saved_id) => {
                         if persist_credentials(state, view, db, before) {
                             view.load_draft(state, &saved_id);
+                            view.editing = false;
+                            ui.close_dialog(editor_key);
                             view.status = Some((true, "已保存凭证".to_string()));
                         }
                     }
                     Err(error) => view.status = Some((false, error)),
                 }
             }
-            if cancel {
+            if cancel || ui.dialog_dismissed(editor_key) {
+                if cancel {
+                    ui.close_dialog(editor_key);
+                }
                 view.draft.password.clear();
                 view.editing = false;
             }

@@ -1202,38 +1202,47 @@ pub(crate) fn render(
         }
 
         if view.editing {
+            let editor_key = ("library", "command-editor");
+            if !ui.is_dialog_open(editor_key) {
+                ui.open_dialog(editor_key);
+            }
             let editor_tabs = tab_options.clone();
             let mut save = false;
             let mut cancel = false;
-            ui_kit::panel(ui).children(|ui| {
-                ui.text(if view.draft.id.is_some() {
+            ui.dialog(editor_key)
+                .title(if view.draft.id.is_some() {
                     "编辑命令"
                 } else {
                     "新建命令"
                 })
-                .font_semibold();
-                ui.text("标题").text_sm().muted();
-                ui.text_input(&mut view.draft.title).placeholder("命令标题");
-                ui.text("说明").text_sm().muted();
-                ui.text_input(&mut view.draft.description).placeholder("可选说明");
-                ui.text("分组").text_sm().muted();
-                ui.select(&mut view.draft.tab_id, &editor_tabs).w_fill();
-                ui.text("标签（逗号分隔）").text_sm().muted();
-                ui.text_input(&mut view.draft.tags).placeholder("例如：部署, 运维");
-                ui.text("命令行（每行一条）").text_sm().muted();
-                ui.textarea(&mut view.draft.lines)
-                    .multiline(6)
-                    .mono()
-                    .placeholder("docker ps\ndocker logs -f <container>");
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("保存命令").primary().clicked() {
-                        save = true;
-                    }
-                    if ui.button("取消").outline().clicked() {
-                        cancel = true;
-                    }
+                .children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        if let Some((false, message)) = view.status.clone() {
+                            ui.alert(message).danger();
+                        }
+                        ui.text("标题").text_sm().muted();
+                        ui.text_input(&mut view.draft.title).placeholder("命令标题");
+                        ui.text("说明").text_sm().muted();
+                        ui.text_input(&mut view.draft.description).placeholder("可选说明");
+                        ui.text("分组").text_sm().muted();
+                        ui.select(&mut view.draft.tab_id, &editor_tabs).w_fill();
+                        ui.text("标签（逗号分隔）").text_sm().muted();
+                        ui.text_input(&mut view.draft.tags).placeholder("例如：部署, 运维");
+                        ui.text("命令行（每行一条）").text_sm().muted();
+                        ui.textarea(&mut view.draft.lines)
+                            .multiline(6)
+                            .mono()
+                            .placeholder("docker ps\ndocker logs -f <container>");
+                        ui.row().gap(8).children(|ui| {
+                            if ui.button("保存命令").primary().clicked() {
+                                save = true;
+                            }
+                            if ui.button("取消").outline().clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
                 });
-            });
             if save {
                 let draft = view.draft.clone();
                 let before = state.doc.clone();
@@ -1245,13 +1254,18 @@ pub(crate) fn render(
                                 .map(|command| command.tab_id.clone())
                                 .unwrap_or_else(|| view.selected_tab.clone());
                             view.load_draft(state, &saved_id);
+                            view.editing = false;
+                            ui.close_dialog(editor_key);
                             view.status = Some((true, "已保存命令".to_string()));
                         }
                     }
                     Err(error) => view.status = Some((false, error)),
                 }
             }
-            if cancel {
+            if cancel || ui.dialog_dismissed(editor_key) {
+                if cancel {
+                    ui.close_dialog(editor_key);
+                }
                 view.editing = false;
             }
         }
