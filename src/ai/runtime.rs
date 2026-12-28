@@ -43,7 +43,7 @@ fn codex_config(home: &Path) -> Result<serde_json::Value, String> {
         return Err("Codex 需要有效的 Responses 服务地址".into());
     }
     Ok(serde_json::json!({
-        "baseUrl": base, "key": field("experimental_bearer_token"), "envKey": field("env_key"),
+        "provider": name, "baseUrl": base, "key": field("experimental_bearer_token"), "envKey": field("env_key"),
         "model": config.get("model").and_then(|v| v.as_str()),
     }))
 }
@@ -74,15 +74,110 @@ pub fn list_models(provider: &str) -> mpsc::Receiver<Result<Vec<String>, String>
     rx
 }
 
-/// 从应用包内加载运行时；开发构建仍使用源码目录与 PATH 中的 Node.js。
-fn sdk_paths(executable: &Path) -> (PathBuf, PathBuf) {
-    if let Some(macos) = executable.parent().filter(|p| p.ends_with("Contents/MacOS")) {
-        let resources = macos.with_file_name("Resources");
-        return (resources.join("node"), resources.join("sdk/bridge.mjs"));
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Finder 启动时 PATH 往往只有系统目录，按常见安装位置补齐本机命令搜索范围。
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.is_absolute() {
+                dirs.push(dir);
+            } else if let Ok(cwd) = std::env::current_dir() {
+                dirs.push(cwd.join(dir));
+            }
+        }
+    }
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        extra.push(home.join(".local/bin"));
+        extra.push(home.join(".volta/bin"));
+        extra.push(home.join(".asdf/shims"));
+        extra.push(home.join(".fnm/current/bin"));
+        extra.push(home.join(".nvm/current/bin"));
+        if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {
+            let mut versions: Vec<_> = versions.filter_map(|entry| entry.ok().map(|e| e.path())).collect();
+            versions.sort();
+            for version in versions.into_iter().rev() {
+                extra.push(version.join("bin"));
+            }
+        }
+    }
+    for dir in extra {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+fn find_command(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(name)).find(|path| executable(path))
+}
+
+fn local_command_path(name: &str) -> Option<PathBuf> {
+    find_command(&search_dirs(), name)
+}
+
+fn agent_path_in(provider: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    match provider {
+        "pi" | "claude" | "codex" => find_command(dirs, provider),
+        _ => None,
+    }
+}
+
+pub(super) fn local_agent_path(provider: &str) -> Option<PathBuf> {
+    agent_path_in(provider, &search_dirs())
+}
+
+fn enhanced_path() -> Option<std::ffi::OsString> {
+    std::env::join_paths(search_dirs()).ok()
+}
+
+fn agent_label(provider: &str) -> &str {
+    match provider {
+        "pi" => "Pi",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => "Agent",
+    }
+}
+
+/// 开发态从源码目录读取桥接脚本，打包后从 .app/Contents/Resources/sdk 读取；运行时使用本机 Node.js。
+fn bridge_script_path(executable: &Path) -> PathBuf {
+    if let Some(macos) = executable.parent().filter(|p| p.ends_with("Contents/MacOS")) {
+        macos.with_file_name("Resources").join("sdk/bridge.mjs")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs")
+    }
+}
+
+fn sdk_paths(executable: &Path) -> (PathBuf, PathBuf) {
     (
-        PathBuf::from("node"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs"),
+        local_command_path("node").unwrap_or_else(|| PathBuf::from("node")),
+        bridge_script_path(executable),
     )
 }
 
@@ -114,9 +209,37 @@ impl Run {
         images: &[PathBuf],
         tools: bool,
     ) -> Result<Self, String> {
+        Self::start_request(provider, model, prompt, cwd, effort, images, tools, "")
+    }
+
+    /// 原生导入会话按 agent + session id + 原工作目录恢复，不拼接历史开新会话。
+    pub fn start_with_session(
+        provider: &str,
+        model: &str,
+        prompt: &str,
+        cwd: &str,
+        effort: &str,
+        images: &[PathBuf],
+        tools: bool,
+        session: &str,
+    ) -> Result<Self, String> {
+        Self::start_request(provider, model, prompt, cwd, effort, images, tools, session)
+    }
+
+    fn start_request(
+        provider: &str,
+        model: &str,
+        prompt: &str,
+        cwd: &str,
+        effort: &str,
+        images: &[PathBuf],
+        tools: bool,
+        session: &str,
+    ) -> Result<Self, String> {
         let request = serde_json::json!({
             "provider": provider, "model": model, "prompt": prompt, "effort": effort,
             "images": images, "tools": tools, "project": !cwd.trim().is_empty(),
+            "resume": session,
         });
         Self::spawn(request, cwd)
     }
@@ -125,15 +248,28 @@ impl Run {
     fn spawn(mut request: serde_json::Value, cwd: &str) -> Result<Self, String> {
         let executable = std::env::current_exe().map_err(|_| "无法定位应用程序")?;
         let (node, bridge) = sdk_paths(&executable);
+        if !node.is_absolute() {
+            return Err("未找到本机 Node.js 22.19 或更高版本，请先安装".into());
+        }
+        let provider = request["provider"].as_str().unwrap_or("");
+        let discovery = request["action"] == "list_models";
+        if matches!(provider, "pi" | "claude" | "codex") && (!discovery || provider == "pi") {
+            let path = local_agent_path(provider).ok_or_else(|| {
+                format!(
+                    "未找到本机 {} 命令，请先安装并确保可执行",
+                    agent_label(provider)
+                )
+            })?;
+            request["agentPath"] = serde_json::json!(path);
+        }
         let mut command = Command::new(node);
         command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
-        let sandbox = if request["action"] == "list_models" {
-            None
-        } else {
-            let dir = tempfile::tempdir().map_err(|_| "无法创建 SDK 临时目录")?;
-            request["sandbox"] = serde_json::json!(dir.path());
-            Some(dir)
-        };
+        if let Some(path) = enhanced_path() {
+            command.env("PATH", path);
+        }
+        let dir = tempfile::tempdir().map_err(|_| "无法创建 SDK 临时目录")?;
+        request["sandbox"] = serde_json::json!(dir.path());
+        let sandbox = Some(dir);
         command
             .arg(bridge)
             .stdin(Stdio::piped())
@@ -269,17 +405,61 @@ impl Drop for Run {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn fake_command(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
     #[test]
     fn sdk_runtime_follows_app_location() {
         let app = Path::new("试用目录/狗狗百宝箱.app/Contents");
         assert_eq!(
-            sdk_paths(&app.join("MacOS/doggy-toolbox")),
-            (app.join("Resources/node"), app.join("Resources/sdk/bridge.mjs"))
+            bridge_script_path(&app.join("MacOS/doggy-toolbox")),
+            app.join("Resources/sdk/bridge.mjs")
         );
         assert_eq!(
-            sdk_paths(Path::new("target/debug/doggy-toolbox")),
-            (PathBuf::from("node"), Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs"))
+            bridge_script_path(Path::new("target/debug/doggy-toolbox")),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/bridge.mjs")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_agent_lookup_finds_only_the_installed_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        let pi = fake_command(dir.path(), "pi", 0o755);
+        assert_eq!(agent_path_in("pi", &dirs), Some(pi));
+        assert_eq!(agent_path_in("claude", &dirs), None);
+        assert_eq!(agent_path_in("codex", &dirs), None);
+        let node = fake_command(dir.path(), "node", 0o755);
+        assert_eq!(find_command(&dirs, "node"), Some(node));
+        assert_eq!(find_command(&dirs, "missing"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_agent_lookup_reports_all_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        for provider in ["pi", "claude", "codex"] {
+            assert_eq!(agent_path_in(provider, &dirs), None, "空目录不应解析 {provider}");
+        }
+        assert_eq!(agent_path_in("unknown", &dirs), None);
+        assert_eq!(agent_path_in("", &dirs), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_agent_lookup_rejects_non_executable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        fake_command(dir.path(), "claude", 0o644);
+        assert_eq!(agent_path_in("claude", &dirs), None);
     }
 
     #[test]
@@ -296,6 +476,48 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "使用临时 HOME、本机三家 CLI 和回环 HTTP 服务核查原生续聊、工具默认关闭与权限边界"]
+    fn isolated_native_resume_bridge() {
+        let root = tempfile::tempdir().unwrap();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk/native-resume.test.mjs");
+        let mut command = Command::new("node");
+        command
+            .arg(script)
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .stdin(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().unwrap();
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "原生续聊回环测试失败：{status}");
+                return;
+            }
+            if started.elapsed() >= Duration::from_secs(55) {
+                #[cfg(unix)]
+                unsafe extern "C" {
+                    fn killpg(pgrp: i32, sig: i32) -> i32;
+                }
+                #[cfg(unix)]
+                // SAFETY: 子进程是本轮新建的进程组长，超时后整组回收避免遗留 CLI。
+                unsafe {
+                    killpg(child.id() as i32, 9);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("原生续聊回环测试超过 55 秒");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn vision(provider: &str) {

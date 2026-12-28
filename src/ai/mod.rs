@@ -1,5 +1,7 @@
+mod agent_icon;
 mod composer;
 mod dashboard;
+mod import;
 mod messages;
 mod pictures;
 mod runtime;
@@ -13,9 +15,9 @@ use std::time::{Duration, Instant};
 use workspace::empty_hint;
 
 const PROVIDERS: [(&str, &str); 3] = [
-    ("pi", "Pi SDK"),
-    ("codex", "Codex SDK"),
-    ("claude", "Claude Agent SDK"),
+    ("pi", "Pi"),
+    ("codex", "Codex"),
+    ("claude", "Claude Code"),
 ];
 const MODULES: [(&str, &str); 5] = [
     ("chat", "对话"),
@@ -160,7 +162,7 @@ impl Turn {
                 }
                 "done" => {
                     self.error = if self.answer.trim().is_empty() {
-                        "SDK 未返回正文".into()
+                        "本机 CLI 未返回正文".into()
                     } else {
                         String::new()
                     };
@@ -168,7 +170,7 @@ impl Turn {
                 }
                 "error" => {
                     self.error = if e.text.trim().is_empty() {
-                        "SDK 调用失败".into()
+                        "本机 CLI 调用失败".into()
                     } else {
                         e.text
                     };
@@ -228,6 +230,13 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct NativeSession {
+    pub provider: String,
+    pub session: String,
+    pub cwd: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Chat {
     title: String,
@@ -235,6 +244,8 @@ struct Chat {
     archived: bool,
     #[serde(default)]
     session: Option<Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeSession>,
     // 只跟随本次打开的会话，不写入历史、备份或模型上下文。
     #[serde(skip)]
     draft: String,
@@ -247,6 +258,40 @@ struct Chat {
     view: messages::View,
 }
 impl Chat {
+    // 已导入会话以原生 agent + session id 恢复；旧记录按裁剪后的空信号形态识别。
+    pub(super) fn native_session(&self) -> Option<NativeSession> {
+        self.native.clone().or_else(|| self.legacy_native())
+    }
+
+    fn legacy_native(&self) -> Option<NativeSession> {
+        let first = self.turns.first()?;
+        let provider = first.provider.as_str();
+        if first.session.trim().is_empty()
+            || !matches!(provider, "pi" | "claude" | "codex")
+            || !self.turns.iter().all(|turn| {
+                turn.session == first.session
+                    && turn.provider == provider
+                    && turn.successful()
+                    && turn.steps.is_empty()
+                    && turn.tools.is_empty()
+                    && turn.summaries.is_empty()
+                    && turn.thinking.is_empty()
+                    && turn.changes.is_empty()
+                    && turn.metrics.is_none()
+                    && turn.usage.is_empty()
+                    && turn.elapsed_ms == 0
+            })
+        {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        Some(NativeSession {
+            provider: provider.to_owned(),
+            session: first.session.clone(),
+            cwd: session.cwd.clone(),
+        })
+    }
+
     fn markdown(&self) -> String {
         let mut out = format!("# {}\n", self.title);
         for t in &self.turns {
@@ -282,9 +327,12 @@ pub struct Assistant {
     history: Vec<Chat>,
     active: Option<usize>,
     run: Option<Flight>,
+    #[cfg(test)]
+    busy_override: bool,
     new_chat: Chat,
     review_chat: Chat,
     workspace: workspace::Workspace,
+    import: import::Import,
     picker: composer::ModelPicker,
     thumbs: pictures::Thumbs,
     reviewing: bool,
@@ -298,8 +346,12 @@ impl Assistant {
         let settings: Settings = store::get(db, "aiSettings")?;
         let mut history: Vec<Chat> = store::get(db, "aiChatSessions")?;
         for chat in &mut history {
+            let legacy = if chat.native.is_none() { chat.legacy_native() } else { None };
             if chat.session.is_none() {
                 chat.session = Some(settings.session(chat.turns.last()));
+            }
+            if chat.native.is_none() {
+                chat.native = legacy;
             }
         }
         Ok(Self {
@@ -312,7 +364,14 @@ impl Assistant {
         self.run.as_ref().map(Flight::status)
     }
     pub fn busy(&self) -> bool {
-        self.run.is_some()
+        #[cfg(test)]
+        {
+            self.run.is_some() || self.busy_override
+        }
+        #[cfg(not(test))]
+        {
+            self.run.is_some()
+        }
     }
     pub fn allowed(&self, module: &str) -> bool {
         self.settings.enabled
@@ -353,12 +412,15 @@ impl Assistant {
         };
         (chat, &mut self.thumbs)
     }
-    fn session(&self) -> Session {
-        let chat = match self.active {
+    fn chat(&self) -> &Chat {
+        match self.active {
             Some(i) => &self.history[i],
             None if self.reviewing => &self.review_chat,
             None => &self.new_chat,
-        };
+        }
+    }
+    fn session(&self) -> Session {
+        let chat = self.chat();
         chat.session
             .clone()
             .unwrap_or_else(|| self.settings.session(chat.turns.last()))
@@ -430,13 +492,32 @@ impl Assistant {
         }
         let session = self.session();
         if !PROVIDERS.iter().any(|(key, _)| *key == session.provider) {
-            return Err("未知 SDK".into());
+            return Err("未知 Agent".into());
         }
+        let native = self.chat().native_session();
+        let thread_tools = self.chat().use_tools;
+        let native = if let Some(native) = native {
+            if native.provider != session.provider {
+                return Err(format!("该会话已绑定原生 {} 会话，不能切换到 {} 继续", native.provider, session.provider));
+            }
+            if native.session.trim().is_empty() || native.cwd.trim().is_empty() {
+                return Err("原生会话记录缺少会话标识或工作目录，无法继续".into());
+            }
+            if session.cwd != native.cwd {
+                return Err("该会话已绑定原生工作目录，不能更换目录继续".into());
+            }
+            if !std::path::Path::new(&native.cwd).is_dir() {
+                return Err(format!("原生会话工作目录不存在或无法访问：{}", native.cwd));
+            }
+            Some(native)
+        } else {
+            None
+        };
         // 启动失败保留原输入；成功后才建立会话，且同一时刻只有一轮在运行。
-        let prompt = self.prompt(&input, before);
+        let prompt = if native.is_some() { input.clone() } else { self.prompt(&input, before) };
         let files = pictures::files(db, &images, &prompt)?;
         let paths: Vec<_> = files.iter().map(|file| file.path().to_owned()).collect();
-        let tools = !self.reviewing && session.provider != "codex" && !session.cwd.trim().is_empty() && self.chat_mut().use_tools;
+        let tools = session.provider != "codex" && !self.reviewing && !session.cwd.trim().is_empty() && thread_tools;
         // 在同一事务里暂存附件和待回答消息，写库失败时不向 SDK 发送请求。
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         pictures::persist(&tx, &mut images)?;
@@ -453,11 +534,20 @@ impl Assistant {
         }
         self.history[i].turns.push(turn);
         let previous = self.history[i].session.replace(session.clone());
+        let previous_native = self.history[i].native.clone();
+        if let Some(native) = &native {
+            self.history[i].native = Some(native.clone());
+        }
         let started = (|| {
             store::put(&tx, "aiChatSessions", &self.history)?;
-            let run = runtime::Run::start_with_images(
-                &session.provider, &session.model, &prompt, &session.cwd, &session.effort, &paths, tools,
-            )?;
+            let run = match &native {
+                Some(native) => runtime::Run::start_with_session(
+                    &session.provider, &session.model, &prompt, &session.cwd, &session.effort, &paths, tools, &native.session,
+                )?,
+                None => runtime::Run::start_with_images(
+                    &session.provider, &session.model, &prompt, &session.cwd, &session.effort, &paths, tools,
+                )?,
+            };
             tx.commit().map_err(|e| e.to_string())?;
             Ok(run)
         })();
@@ -466,6 +556,7 @@ impl Assistant {
             Err(e) => {
                 self.history[i].turns.pop();
                 self.history[i].session = previous;
+                self.history[i].native = previous_native;
                 if new { self.history.pop(); }
                 return Err(e);
             }
@@ -539,6 +630,8 @@ impl Assistant {
                 Err(e) => { ui.toast(e).danger(); }
             }
         }
+        let picker = &mut self.picker;
+        picker.ensure_agents();
         setting_section(ui, "启用与适用模块", "关闭对话后，各模块也将暂停 AI 复核。", |ui| {
             let cols = if ui.available_width() < 540. { 2 } else { 3 };
             ui.grid_cols(cols).w_fill().gap(14).children(|ui| {
@@ -559,20 +652,35 @@ impl Assistant {
             let mut agent = s.provider.as_str();
             if ui.segmented(&mut agent).w_fill().aria_label("新对话默认 Agent").children(|g| {
                 for (key, label) in PROVIDERS {
-                    g.item(key, label);
+                    let item = g.item(key, label);
+                    let _ = match agent_icon::source(key) {
+                        Some(icon) => item.icon(icon),
+                        None => item,
+                    };
                 }
             }) {
                 s.provider = agent.into();
             }
-            for (i, (_, name)) in PROVIDERS.iter().enumerate() {
-                ui.row().w_fill().items_center().gap(10).children(|ui| {
-                    ui.text(*name).w(140).text_sm().font_semibold();
-                    ui.text_input(&mut s.models[i]).w_fill().aria_label(format!("{name} 默认模型"))
-                        .placeholder(if i == 0 { "provider/model" } else { "本机默认模型" });
+            for (i, (provider, name)) in PROVIDERS.iter().enumerate() {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        agent_icon::show(ui, provider, 18.);
+                        ui.text(*name).w(140).text_sm().font_semibold();
+                        ui.text_input(&mut s.models[i]).w_fill().aria_label(format!("{name} 默认模型"))
+                            .placeholder(if i == 0 { "provider/model" } else { "本机默认模型" });
+                    });
+                    agent_icon::availability(ui, provider, &picker.presence);
                 });
             }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text("重新检测只读本机文件，不会自动切换 Agent。").text_sm().muted().w_fill();
+                if ui.button("重新检测本机 Agent").small().outline().clicked() {
+                    picker.refresh_agents();
+                    ui.request_repaint();
+                }
+            });
         });
-        setting_section(ui, "默认展开", "只显示 SDK 返回的记录。关闭后仍可按轮展开，不影响追问。", |ui| {
+        setting_section(ui, "默认展开", "只显示本机 CLI 返回的记录。关闭后仍可按轮展开，不影响追问。", |ui| {
             ui.row().w_fill().flex_wrap().gap(16).children(|ui| {
                 ui.switch(&mut s.folds.summary, "思考摘要");
                 ui.switch(&mut s.folds.tools, "工具调用");
@@ -813,6 +921,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_availability_state_is_cached_and_only_refreshed_explicitly() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let db = memory_db();
+            let mut assistant = Assistant::load(&db).unwrap();
+            assistant.picker.presence.set_installed(&["codex"]);
+            let mut h = Harness::new(assistant, db, true, 480.0, theme);
+            h.frame();
+            h.frame();
+            let text = h.all_text();
+            assert!(text.contains("已安装") && text.contains("/测试/codex"));
+            assert!(text.contains("未安装：未找到本机 pi 命令"));
+            assert!(text.contains("curl -fsSL https://pi.dev/install.sh | sh"));
+            assert!(text.contains("npm install -g @anthropic-ai/claude-code"));
+            assert!(text.contains("重新检测本机 Agent"));
+            // 连续渲染保留缓存结果，缺失 Agent 不会改变用户选择。
+            assert!(h.app.assistant.picker.presence.installed("codex"));
+            assert!(!h.app.assistant.picker.presence.installed("pi"));
+            assert_eq!(h.app.assistant.settings.provider, "pi");
+            assert_eq!(h.app.assistant.settings_draft.as_ref().unwrap().provider, "pi");
+            h.assert_fits(480.0);
+
+            h.click("重新检测本机 Agent");
+            for (provider, _) in PROVIDERS {
+                assert_eq!(
+                    h.app.assistant.picker.presence.installed(provider),
+                    runtime::local_agent_path(provider).is_some(),
+                    "{provider} 重新检测应使用运行时接口"
+                );
+            }
+            assert_eq!(h.app.assistant.settings.provider, "pi");
+            assert_eq!(h.app.assistant.settings_draft.as_ref().unwrap().provider, "pi");
+        }
+    }
+
+    #[test]
+    fn model_picker_shows_missing_agent_guidance_and_keeps_selection() {
+        let mut h = Harness::conversation(vec![turn("问", "答", "")]);
+        h.app.assistant.chat_mut().session = Some(Session {
+            cwd: "/tmp".into(),
+            provider: "pi".into(),
+            model: "demo/model".into(),
+            effort: String::new(),
+        });
+        h.app.assistant.picker.presence.set_installed(&["claude"]);
+        h.frame();
+        h.frame();
+        h.click("选择模型");
+        let text = h.all_text();
+        assert!(text.contains("未安装：未找到本机 pi 命令"));
+        assert!(text.contains("curl -fsSL https://pi.dev/install.sh | sh"));
+        assert!(text.contains("重新检测本机 Agent"));
+        assert_eq!(h.app.assistant.session().provider, "pi");
+        assert!(h.nodes().iter().any(|n| n.role() == Role::Button && n.label() == Some("选择模型")));
+        h.assert_fits(480.0);
+    }
+
+    #[test]
+    fn imported_session_locks_agent_and_directory_but_allows_model_and_effort() {
+        let imported = Chat {
+            title: "导入会话".into(),
+            turns: vec![Turn {
+                question: "原问".into(),
+                answer: "原答".into(),
+                provider: "claude".into(),
+                session: "native-1".into(),
+                model: "claude-sonnet-4-6".into(),
+                ts: Some(1),
+                ..Default::default()
+            }],
+            native: Some(NativeSession {
+                provider: "claude".into(),
+                session: "native-1".into(),
+                cwd: "/tmp/imported".into(),
+            }),
+            session: Some(Session {
+                cwd: "/tmp/imported".into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: String::new(),
+            }),
+            ..Default::default()
+        };
+        let assistant = Assistant {
+            history: vec![imported],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 480., Theme::dark());
+        h.app.assistant.picker.presence.set_installed(&["pi", "claude", "codex"]);
+        h.frame();
+        h.frame();
+        assert!(!h.all_text().contains("Claude Agent SDK"));
+
+        h.click("选择模型");
+        let text = h.all_text();
+        assert!(text.contains("Claude Code") && text.contains("导入会话沿用原 Agent，不可切换"));
+        assert!(!h.nodes().iter().any(|n| n.label() == Some("会话 Agent") || n.value() == Some("会话 Agent")));
+        assert!(!h.nodes().iter().any(|n| matches!(n.label().or_else(|| n.value()), Some("Pi") | Some("Codex"))));
+        h.type_value("claude-opus", |n| n.value() == Some("claude-sonnet-4-6"));
+        h.click("高");
+        h.click("应用模型");
+        let session = h.app.assistant.session();
+        assert_eq!(
+            (session.provider.as_str(), session.model.as_str(), session.effort.as_str(), session.cwd.as_str()),
+            ("claude", "claude-opus", "high", "/tmp/imported")
+        );
+        let saved = Assistant::load(&h.app.db).unwrap().history[0].session.clone().unwrap();
+        assert_eq!((saved.provider.as_str(), saved.model.as_str(), saved.cwd.as_str()), ("claude", "claude-opus", "/tmp/imported"));
+
+        h.click("会话选项");
+        let text = h.all_text();
+        assert!(text.contains("/tmp/imported") && text.contains("导入会话继续原会话，原工作目录只读。"));
+        assert!(!text.contains("选择文件夹"));
+        assert!(!h.nodes().iter().any(|n| n.placeholder() == Some("启动目录")));
+        assert!(!h.app.assistant.chat_mut().use_tools, "导入会话工具默认关闭");
+        h.click("启用工具与 MCP，每次操作单独确认");
+        assert!(h.app.assistant.chat_mut().use_tools);
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn open_model_popover_never_pollutes_switched_session_and_plain_chat_can_switch_agent() {
+        let chat = |title: &str, cwd: &str, model: &str| Chat {
+            title: title.into(),
+            turns: vec![Turn {
+                question: "问".into(),
+                answer: "答".into(),
+                provider: "claude".into(),
+                ..Default::default()
+            }],
+            session: Some(Session {
+                cwd: cwd.into(),
+                provider: "claude".into(),
+                model: model.into(),
+                effort: String::new(),
+            }),
+            ..Default::default()
+        };
+        let assistant = Assistant {
+            history: vec![chat("会话甲", "/tmp/a", "a-model"), chat("会话乙", "/tmp/b", "b-model")],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 980., Theme::dark());
+        h.app.assistant.picker.presence.set_installed(&["pi", "claude", "codex"]);
+        h.frame();
+        h.frame();
+
+        // 在会话甲弹层里改 Agent 但不应用，随后切到会话乙；旧草稿不得落到他人身上。
+        h.click("选择模型");
+        h.click("Codex");
+        let session = h.app.assistant.session();
+        assert_eq!((session.provider.as_str(), session.model.as_str(), session.cwd.as_str()), ("claude", "a-model", "/tmp/a"));
+        h.click("会话乙");
+        assert_eq!(h.app.assistant.active, Some(1));
+        assert!(!h.all_text().contains("应用模型"), "切会话后旧弹层不应残留可提交入口");
+        h.click("选择模型");
+        h.click("应用模型");
+        let session = h.app.assistant.session();
+        assert_eq!((session.provider.as_str(), session.model.as_str(), session.cwd.as_str()), ("claude", "b-model", "/tmp/b"));
+
+        // 普通会话可切换 Agent，并保留当前会话目录；另一会话保持原样。
+        h.click("选择模型");
+        h.click("Codex");
+        h.click("应用模型");
+        let session = h.app.assistant.session();
+        assert_eq!((session.provider.as_str(), session.cwd.as_str()), ("codex", "/tmp/b"));
+        let a = h.app.assistant.history[0].session.as_ref().unwrap();
+        assert_eq!((a.provider.as_str(), a.model.as_str(), a.cwd.as_str()), ("claude", "a-model", "/tmp/a"));
+        h.assert_fits(980.);
+    }
+
+    #[test]
+    fn switching_enabled_chat_to_codex_forces_tools_off() {
+        let assistant = Assistant {
+            history: vec![Chat {
+                title: "会话".into(),
+                session: Some(Session {
+                    cwd: "/tmp/a".into(),
+                    provider: "claude".into(),
+                    model: "m".into(),
+                    effort: String::new(),
+                }),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 980., Theme::dark());
+        h.app.assistant.picker.presence.set_installed(&["pi", "claude", "codex"]);
+        h.frame();
+        h.frame();
+        h.click("会话选项");
+        h.click("启用工具与 MCP，每次操作单独确认");
+        assert!(h.app.assistant.chat_mut().use_tools);
+
+        h.click("选择模型");
+        h.click("Codex");
+        h.click("应用模型");
+        let session = h.app.assistant.session();
+        assert_eq!((session.provider.as_str(), session.cwd.as_str()), ("codex", "/tmp/a"));
+        assert!(!h.app.assistant.chat_mut().use_tools, "切换到 Codex 必须关闭工具");
+        let text = h.all_text();
+        assert!(text.contains("Codex 仅支持对话，工具已关闭"));
+        assert!(!text.contains("不支持逐次审批") && !text.contains("启用工具与 MCP"));
+        assert!(!h.nodes().iter().any(|n| n.role() == Role::Switch));
+    }
+
     impl Harness {
         fn conversation(turns: Vec<Turn>) -> Self {
             let assistant = Assistant {
@@ -889,6 +1206,53 @@ mod tests {
             provider: "pi".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn native_resume_identity_ignores_ordinary_chats_with_turn_session() {
+        let session = Session {
+            cwd: "/tmp".into(),
+            provider: "pi".into(),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let imported = Chat {
+            title: "已导入".into(),
+            session: Some(session.clone()),
+            turns: vec![Turn {
+                provider: "pi".into(),
+                session: "pi-session".into(),
+                ts: Some(1),
+                ..turn("问", "答", "")
+            }],
+            ..Default::default()
+        };
+        let native = imported.native_session().expect("旧导入记录应识别为原生会话");
+        assert_eq!(
+            (native.provider.as_str(), native.session.as_str(), native.cwd.as_str()),
+            ("pi", "pi-session", "/tmp")
+        );
+
+        let mut ordinary_turn = turn("问", "答", "");
+        ordinary_turn.session = "from-old-sdk".into();
+        ordinary_turn.steps.push("已开始".into());
+        let ordinary = Chat {
+            title: "普通".into(),
+            session: Some(session),
+            turns: vec![ordinary_turn],
+            ..Default::default()
+        };
+        assert!(ordinary.native_session().is_none());
+        let minimal = Chat {
+            title: "普通".into(),
+            turns: vec![Turn {
+                provider: "pi".into(),
+                session: "from-old-sdk".into(),
+                ..turn("问", "答", "")
+            }],
+            ..Default::default()
+        };
+        assert!(minimal.native_session().is_none());
     }
 
     #[test]
@@ -1389,8 +1753,11 @@ mod tests {
         assert!(h.app.assistant.history.is_empty() && !h.app.assistant.busy());
         h.app.options = true;
         h.frame();
+        let text = h.all_text();
+        assert!(text.contains("Claude Code") && text.contains("Pi") && text.contains("Codex"));
+        assert!(!text.contains("Pi SDK") && !text.contains("Codex SDK") && !text.contains("Claude Agent SDK"));
         h.click("工具复核");
-        h.click("Codex SDK");
+        h.click("Codex");
         assert!(h.app.assistant.allowed("tools"));
         assert_eq!(h.app.assistant.settings.provider, "pi");
         h.app.assistant.settings_draft.as_mut().unwrap().system = "仅保存后使用".into();
@@ -1536,7 +1903,7 @@ mod tests {
         h.click("会话选项");
         h.type_value(dir.to_str().unwrap(), |n| n.placeholder() == Some("启动目录"));
         h.click("选择模型");
-        if std::env::var("DOGGY_PROJECT_AGENT").as_deref() == Ok("claude") { h.click("Claude Agent SDK"); }
+        if std::env::var("DOGGY_PROJECT_AGENT").as_deref() == Ok("claude") { h.click("Claude Code"); }
         h.click("高");
         h.click("应用模型");
         h.click("启用工具与 MCP，每次操作单独确认");
@@ -1889,8 +2256,8 @@ mod tests {
         let text = harness.all_text();
         assert!(text.contains("还没有对话"), "删除后应回到空态：{text}");
         assert!(
-            original.contains("pi"),
-            "旧消息未显示原始 provider：{original}"
+            original.contains("Pi"),
+            "旧消息未显示 Agent 名称：{original}"
         );
     }
 }

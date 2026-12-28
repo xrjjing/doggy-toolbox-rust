@@ -1,7 +1,7 @@
 //! AI 用量统计页：合并本机 CLI 日志（后台线程扫描）与工具箱内部记录，
 //! 聚合全部在后台线程进行，避免大日志量在 UI 帧内卡顿。界面渲染在父级滚动视口内。
 mod charts;
-mod logs;
+pub(super) mod logs;
 mod model;
 
 use chrono::{Datelike, Local, NaiveDate};

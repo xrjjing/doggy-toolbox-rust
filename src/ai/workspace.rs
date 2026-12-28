@@ -1,5 +1,6 @@
 //! 侧栏和消息区分别滚动；标题和输入面板不进入滚动容器。
-use super::{Assistant, Chat};
+use super::import::DIALOG;
+use super::{Assistant, Chat, agent_icon};
 use cpui::{Align, IconName as Icon, Ui};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,6 +16,8 @@ pub(super) struct Workspace {
     pub(super) options: bool,
     // 删除会使 Vec 的索引复用，不能让旧编辑器的撤销历史跟到下一个会话。
     pub(super) generation: usize,
+    // 同一实际目录的 Git 根只查一次，避免界面每帧访问文件系统；改动 cwd 会产生新键。
+    roots: HashMap<String, String>,
 }
 
 impl Workspace {
@@ -38,6 +41,32 @@ pub(super) fn project_display_name(path: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+/// 会话归属项目：最近一层包含 `.git` 文件或目录的祖先，没有 Git 时按完整文件夹路径。
+/// 只用于分组键，调用方保留会话里的实际 cwd，不因分组改写它。
+pub(super) fn project_root(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = trimmed.trim_end_matches(['/', '\\']);
+    // 根目录自身也是有效路径，不能裁剪成空串后和「无项目」合并。
+    let cleaned = if cleaned.is_empty() && trimmed.starts_with('/') {
+        "/"
+    } else {
+        cleaned
+    };
+    let base = Path::new(cleaned);
+    for dir in base.ancestors() {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return dir.to_string_lossy().into_owned();
+        }
+    }
+    cleaned.to_owned()
+}
+
 impl Assistant {
     /// 宿主传入剩余的整块区域。窄屏历史和对话互斥，宽屏收起侧栏后释放全部宽度。
     /// 返回是否请求宿主打开现有的 AI 设置页。
@@ -50,7 +79,7 @@ impl Assistant {
                 ui.column()
                     .fill()
                     .gap(10).p(16)
-                    .children(|ui| self.sidebar(ui, false));
+                    .children(|ui| self.sidebar(ui, db, false));
                 return;
             }
             if wide && !self.workspace.collapsed {
@@ -60,7 +89,7 @@ impl Assistant {
                     .gap(10)
                     .px(12).py(16)
                     .bg(t.surface.mix(t.background, 0.35).alpha(0.54))
-                    .children(|ui| self.sidebar(ui, true));
+                    .children(|ui| self.sidebar(ui, db, true));
             }
             ui.key("conversation", |ui| {
                 ui.column().fill().items_center().children(|ui| {
@@ -82,10 +111,11 @@ impl Assistant {
                 });
             });
         });
+        self.import_ui(ui, db);
         open_settings
     }
 
-    fn sidebar(&mut self, ui: &mut Ui<'_>, wide: bool) {
+    fn sidebar(&mut self, ui: &mut Ui<'_>, db: &Connection, wide: bool) {
         ui.row().w_fill().items_center().drag_window().children(|ui| {
             ui.text("项目会话").font_semibold().text_size(16).w_fill();
             if ui
@@ -109,6 +139,17 @@ impl Assistant {
         if ui.button("新对话").icon(Icon::Plus).w_fill().primary().clicked() {
             self.select_chat(None, false);
         }
+        if ui
+            .button("导入会话")
+            .icon(Icon::Download)
+            .w_fill()
+            .outline()
+            .disabled(self.busy())
+            .clicked()
+        {
+            self.open_import(ui.waker());
+            ui.open_dialog(DIALOG);
+        }
         if (!self.review_chat.draft.is_empty() || !self.review_chat.pictures.empty()) && ui.button("复核草稿").w_fill().clicked() {
             self.select_chat(None, true);
         }
@@ -121,19 +162,57 @@ impl Assistant {
             g.item(false, "会话记录");
             g.item(true, "已归档");
         });
-        // 使用完整路径分组，不把同名目录合并，也不为每次搜索重新生成 Markdown。
-        // 分组键借用会话与设置里的路径，避免每帧为所有匹配会话复制路径。
+        // 按最近 Git 根目录分组；没有 Git 时按完整文件夹路径，不把同名目录合并。
+        // 分组键借用缓存和会话路径，避免每帧为所有匹配会话复制路径或访问文件系统。
         let query = self.filter.trim();
-        let mut groups = BTreeMap::<&str, Vec<usize>>::new();
-        for (i, chat) in self.history.iter().enumerate().rev() {
-            if chat.archived == self.show_archived && chat.matches(query) {
-                let path = chat
-                    .session
-                    .as_ref()
-                    .map_or(self.settings.cwd.as_str(), |s| s.cwd.as_str())
-                    .trim();
-                groups.entry(path).or_default().push(i);
+        let matched: Vec<usize> = self
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, chat)| {
+                (chat.archived == self.show_archived && chat.matches(query)).then_some(i)
+            })
+            .collect();
+        for &i in &matched {
+            let path = self.history[i]
+                .session
+                .as_ref()
+                .map_or(self.settings.cwd.as_str(), |s| s.cwd.as_str())
+                .trim();
+            if !self.workspace.roots.contains_key(path) {
+                let root = project_root(path);
+                self.workspace.roots.insert(path.to_owned(), root);
             }
+        }
+        let active_new_raw = (self.active.is_none() && !self.reviewing).then(|| {
+            self.new_chat
+                .session
+                .as_ref()
+                .map_or(self.settings.cwd.as_str(), |s| s.cwd.as_str())
+                .trim()
+                .to_owned()
+        });
+        if let Some(path) = active_new_raw.as_deref()
+            && !self.workspace.roots.contains_key(path)
+        {
+            let root = project_root(path);
+            self.workspace.roots.insert(path.to_owned(), root);
+        }
+        let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+        for i in matched {
+            let path = self.history[i]
+                .session
+                .as_ref()
+                .map_or(self.settings.cwd.as_str(), |s| s.cwd.as_str())
+                .trim();
+            let root = self
+                .workspace
+                .roots
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or(path);
+            groups.entry(root).or_default().push(i);
         }
         // 同名项目计数只遍历一次分组键，避免每个项目再扫全部路径。
         let mut leaf_counts = HashMap::<&str, usize>::new();
@@ -142,15 +221,17 @@ impl Assistant {
         }
         let mut selected = None;
         let mut new_in_project: Option<String> = None;
+        let mut archive_toggle: Option<usize> = None;
+        let mut delete_confirmed: Option<usize> = None;
         let t = ui.theme();
-        let active_new_cwd = (self.active.is_none() && !self.reviewing)
-            .then(|| {
-                self.new_chat
-                    .session
-                    .as_ref()
-                    .map_or(self.settings.cwd.as_str(), |s| s.cwd.as_str())
-                    .trim()
-            });
+        let busy = self.busy();
+        let active_new_cwd = active_new_raw.as_deref().map(|path| {
+            self.workspace
+                .roots
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or(path)
+        });
         ui.scroll().fill().gap(4).scrollbar_gutter().children(|ui| {
             if groups.is_empty() {
                 ui.text(if !query.is_empty() {
@@ -246,6 +327,12 @@ impl Assistant {
                             for &i in items {
                                 let chat = &self.history[i];
                                 let title = chat.label();
+                                let archived = chat.archived;
+                                let provider = chat
+                                    .session
+                                    .as_ref()
+                                    .map_or(self.settings.provider.as_str(), |s| s.provider.as_str());
+                                let agent = agent_icon::source(provider).unwrap_or(Icon::MessageSquare.into());
                                 ui.key(i, |ui| {
                                     ui.row().w_fill().items_center().gap(4).children(|ui| {
                                         if let Some(run) = self.run.as_ref().filter(|r| r.owner == i) {
@@ -256,13 +343,52 @@ impl Assistant {
                                         let mut current = self.active;
                                         if ui
                                             .sidebar_item(&mut current, Some(i), title)
-                                            .icon(Icon::MessageSquare)
+                                            .icon(agent)
                                             .tooltip(title)
                                             .clicked()
                                         {
                                             selected = Some(i);
                                         }
+                                        // 每行直接提供归档/恢复和删除，标签带标题以区分非当前行。
+                                        let action = if archived { "恢复" } else { "归档" };
+                                        if ui
+                                            .button(action)
+                                            .icon(if archived { Icon::RotateCcw } else { Icon::Archive })
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .disabled(busy)
+                                            .tooltip(action)
+                                            .aria_label(format!("{action} {title}"))
+                                            .clicked()
+                                        {
+                                            archive_toggle = Some(i);
+                                        }
+                                        if ui
+                                            .button("删除")
+                                            .icon(Icon::Trash)
+                                            .icon_only()
+                                            .small()
+                                            .danger()
+                                            .disabled(busy)
+                                            .tooltip("删除")
+                                            .aria_label(format!("删除 {title}"))
+                                            .clicked()
+                                        {
+                                            ui.open_dialog(("delete-chat-row", self.workspace.generation, i));
+                                        }
                                     });
+                                    let dialog = ("delete-chat-row", self.workspace.generation, i);
+                                    let confirmed = ui
+                                        .alert_dialog(dialog, "删除这段对话？")
+                                        .description("再次点击「确认删除」将移除该对话及其全部消息，无法恢复。")
+                                        .cancel("取消")
+                                        .confirm("确认删除")
+                                        .danger()
+                                        .confirmed();
+                                    if confirmed && !busy {
+                                        delete_confirmed = Some(i);
+                                    }
                                 });
                             }
                         });
@@ -272,8 +398,43 @@ impl Assistant {
         });
         if let Some(path) = new_in_project {
             self.start_project_chat(path);
+        } else if let Some(i) = delete_confirmed {
+            self.delete_chat(db, i);
+        } else if let Some(i) = archive_toggle {
+            self.toggle_archive(db, i);
         } else if let Some(i) = selected {
             self.select_chat(Some(i), false);
+        }
+    }
+
+    fn toggle_archive(&mut self, db: &Connection, i: usize) {
+        let Some(chat) = self.history.get_mut(i) else {
+            return;
+        };
+        let old = chat.archived;
+        chat.archived = !old;
+        if !self.save(db) {
+            if let Some(chat) = self.history.get_mut(i) {
+                chat.archived = old;
+            }
+        }
+    }
+
+    /// 删除指定会话；非当前行只删除目标并修正当前索引，当前行删除后才回到新对话。
+    fn delete_chat(&mut self, db: &Connection, i: usize) {
+        if self.busy() || i >= self.history.len() {
+            return;
+        }
+        let chat = self.history.remove(i);
+        if self.save(db) {
+            self.workspace.generation += 1;
+            match self.active {
+                Some(active) if active == i => self.select_chat(None, false),
+                Some(active) if active > i => self.active = Some(active - 1),
+                _ => {}
+            }
+        } else {
+            self.history.insert(i, chat);
         }
     }
 
@@ -397,18 +558,9 @@ impl Assistant {
                 .cancel("取消").confirm("确认删除").danger().confirmed() && !busy;
             // 失败时保留原会话、输入和折叠状态，避免下一次保存误提交失败的操作。
             if remove {
-                let chat = self.history.remove(i);
-                if self.save(db) {
-                    self.workspace.generation += 1;
-                    self.select_chat(None, false);
-                } else {
-                    self.history.insert(i, chat);
-                }
+                self.delete_chat(db, i);
             } else if toggle_archive {
-                self.history[i].archived = !archived;
-                if !self.save(db) {
-                    self.history[i].archived = archived;
-                }
+                self.toggle_archive(db, i);
             } else if save_title {
                 let old = std::mem::replace(&mut self.history[i].title, self.workspace.title_draft.clone());
                 if !self.save(db) {
@@ -698,5 +850,251 @@ mod tests {
         let restored = all_text(&ctx);
         assert!(!restored.contains("甲对话") && !restored.contains("丙对话"));
         assert!(restored.contains("乙对话"));
+    }
+
+    #[test]
+    fn project_root_uses_nearest_git_entry_and_keeps_same_leaf_folders_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("仓库");
+        let nested = repo.join("src/深层");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            project_root(&nested.to_string_lossy()),
+            repo.to_string_lossy()
+        );
+        // 最近一层 .git 优先：内层 .git 文件（worktree/submodule）作为根目录。
+        let worktree = repo.join("内部工作树");
+        let worktree_sub = worktree.join("子目录");
+        std::fs::create_dir_all(&worktree_sub).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../.git\n").unwrap();
+        assert_eq!(
+            project_root(&worktree_sub.to_string_lossy()),
+            worktree.to_string_lossy()
+        );
+
+        // 没有 .git 时按完整路径区分，同名末级目录绝不合并。
+        let left = tmp.path().join("一/同名");
+        let right = tmp.path().join("二/同名");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        assert_eq!(project_root(&left.to_string_lossy()), left.to_string_lossy());
+        assert_eq!(project_root(&right.to_string_lossy()), right.to_string_lossy());
+        assert_ne!(
+            project_root(&left.to_string_lossy()),
+            project_root(&right.to_string_lossy())
+        );
+        assert_eq!(project_root(""), "");
+        // 根目录 '/' 是有效目录，不能和空目录或「无项目」合并。
+        assert_eq!(project_root("/"), "/");
+        assert_ne!(project_root("/"), project_root(""));
+    }
+
+    #[test]
+    fn row_actions_target_non_current_chat_and_keep_current_draft_and_index() {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        let chat = |title: &str, cwd: &str| Chat {
+            title: title.into(),
+            draft: format!("{title}草稿"),
+            session: Some(Session {
+                cwd: cwd.into(),
+                provider: "pi".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let assistant = Assistant {
+            history: vec![chat("甲对话", "/work/项目甲"), chat("乙对话", "/work/项目乙")],
+            active: Some(1),
+            ..Default::default()
+        };
+        let mut theme = Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut target = Offscreen::new(980.0, 900.0, 1.0).unwrap();
+        let mut app = SidebarApp { assistant, db };
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+
+        // 归档非当前行不改变当前会话与草稿，立即写库；恢复后回到原分组。
+        click_button(&mut ctx, &mut target, &mut app, "归档 甲对话");
+        assert!(app.assistant.history[0].archived);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].draft, "乙对话草稿");
+        assert_eq!(
+            store::get::<serde_json::Value>(&app.db, "aiChatSessions").unwrap()[0]["archived"],
+            true
+        );
+        app.assistant.show_archived = true;
+        ctx.frame(&mut target, &mut app);
+        click_button(&mut ctx, &mut target, &mut app, "恢复 甲对话");
+        assert!(!app.assistant.history[0].archived);
+        assert_eq!(app.assistant.active, Some(1));
+        app.assistant.show_archived = false;
+        ctx.frame(&mut target, &mut app);
+
+        // 删除非当前行只移除目标；当前索引随之前移，当前草稿保持。
+        click_button(&mut ctx, &mut target, &mut app, "删除 甲对话");
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| n.role() == Role::Dialog));
+        assert_eq!(app.assistant.history.len(), 2);
+        click_button(&mut ctx, &mut target, &mut app, "确认删除");
+        assert_eq!(app.assistant.history.len(), 1);
+        assert_eq!(app.assistant.history[0].title, "乙对话");
+        assert_eq!(app.assistant.history[0].draft, "乙对话草稿");
+        assert_eq!(app.assistant.active, Some(0));
+        assert_eq!(
+            store::get::<serde_json::Value>(&app.db, "aiChatSessions")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn selection_changes_keep_search_fold_archive_filter_cwd_and_drafts() {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd_a = tmp.path().join("项目甲/子");
+        let cwd_b = tmp.path().join("项目乙");
+        let cwd_c = tmp.path().join("项目乙/子");
+        let cwd_new = tmp.path().join("新项目");
+        for dir in [&cwd_a, &cwd_b, &cwd_c] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let chat = |title: &str, cwd: &Path| Chat {
+            title: title.into(),
+            draft: format!("{title}草稿"),
+            session: Some(Session {
+                cwd: cwd.to_string_lossy().into_owned(),
+                provider: "pi".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut assistant = Assistant {
+            history: vec![
+                chat("甲对话", &cwd_a),
+                chat("乙对话", &cwd_b),
+                chat("丙对话", &cwd_c),
+            ],
+            active: Some(2),
+            filter: "对话".into(),
+            ..Default::default()
+        };
+        assistant.workspace.folded.insert(cwd_a.to_string_lossy().into_owned());
+        assistant.new_chat.session = Some(Session {
+            cwd: cwd_new.to_string_lossy().into_owned(),
+            provider: "pi".into(),
+            ..Default::default()
+        });
+        assistant.new_chat.draft = "新草稿".into();
+        let mut theme = Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut target = Offscreen::new(980.0, 900.0, 1.0).unwrap();
+        let mut app = SidebarApp { assistant, db };
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // 搜索条件下删除非当前行：当前会话前移，草稿、实际 cwd、搜索和折叠状态保留。
+        click_button(&mut ctx, &mut target, &mut app, "删除 甲对话");
+        click_button(&mut ctx, &mut target, &mut app, "确认删除");
+        assert_eq!(app.assistant.history.len(), 2);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].title, "丙对话");
+        assert_eq!(app.assistant.history[1].draft, "丙对话草稿");
+        assert_eq!(app.assistant.session().cwd, cwd_c.to_string_lossy());
+        assert_eq!(app.assistant.filter, "对话");
+        assert!(app.assistant.workspace.folded.contains(cwd_a.to_string_lossy().as_ref()));
+        assert!(!app.assistant.show_archived);
+
+        // 归档/恢复非当前行不改变选中项、草稿、实际 cwd 与已归档筛选。
+        click_button(&mut ctx, &mut target, &mut app, "归档 乙对话");
+        assert!(app.assistant.history[0].archived);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].draft, "丙对话草稿");
+        assert_eq!(app.assistant.session().cwd, cwd_c.to_string_lossy());
+        app.assistant.show_archived = true;
+        ctx.frame(&mut target, &mut app);
+        click_button(&mut ctx, &mut target, &mut app, "恢复 乙对话");
+        assert!(!app.assistant.history[0].archived);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].draft, "丙对话草稿");
+        assert_eq!(app.assistant.filter, "对话");
+        assert!(app.assistant.show_archived);
+
+        // 已归档筛选下删除当前会话：回到新对话，新对话草稿和实际 cwd 保留。
+        app.assistant.show_archived = false;
+        app.assistant.filter = "丙".into();
+        ctx.frame(&mut target, &mut app);
+        click_button(&mut ctx, &mut target, &mut app, "删除 丙对话");
+        click_button(&mut ctx, &mut target, &mut app, "确认删除");
+        assert_eq!(app.assistant.history.len(), 1);
+        assert_eq!(app.assistant.active, None);
+        assert_eq!(app.assistant.new_chat.draft, "新草稿");
+        assert_eq!(app.assistant.session().cwd, cwd_new.to_string_lossy());
+        assert_eq!(app.assistant.filter, "丙");
+        assert!(app.assistant.workspace.folded.contains(cwd_a.to_string_lossy().as_ref()));
+        assert!(!app.assistant.show_archived);
+        let text = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_string))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("没有匹配的对话"), "{text}");
+    }
+
+    #[test]
+    fn row_actions_roll_back_when_saving_fails() {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        let chat = |title: &str| Chat {
+            title: title.into(),
+            draft: format!("{title}草稿"),
+            session: Some(Session {
+                cwd: "/work/项目甲".into(),
+                provider: "pi".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let assistant = Assistant {
+            history: vec![chat("甲对话"), chat("乙对话")],
+            active: Some(1),
+            ..Default::default()
+        };
+        let mut theme = Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut target = Offscreen::new(980.0, 900.0, 1.0).unwrap();
+        let mut app = SidebarApp { assistant, db };
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+        app.db.execute_batch("PRAGMA query_only=ON").unwrap();
+
+        click_button(&mut ctx, &mut target, &mut app, "归档 乙对话");
+        assert!(!app.assistant.history[1].archived);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].draft, "乙对话草稿");
+
+        click_button(&mut ctx, &mut target, &mut app, "删除 乙对话");
+        click_button(&mut ctx, &mut target, &mut app, "确认删除");
+        assert_eq!(app.assistant.history.len(), 2);
+        assert_eq!(app.assistant.active, Some(1));
+        assert_eq!(app.assistant.history[1].title, "乙对话");
+        assert_eq!(app.assistant.history[1].draft, "乙对话草稿");
+        assert_eq!(
+            store::get::<serde_json::Value>(&app.db, "aiChatSessions").unwrap(),
+            serde_json::Value::Null
+        );
+        app.db.execute_batch("PRAGMA query_only=OFF").unwrap();
     }
 }

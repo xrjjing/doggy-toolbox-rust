@@ -32,10 +32,17 @@ pub(super) fn scan() -> Result<(Vec<Row>, Vec<String>), String> {
     scan_sources(&sources, &cache_path)
 }
 
-struct Sources {
-    pi_sessions: PathBuf,
-    claude_projects: PathBuf,
-    codex_home: PathBuf,
+#[derive(Clone)]
+pub(crate) struct Sources {
+    pub(crate) pi_sessions: PathBuf,
+    pub(crate) claude_projects: PathBuf,
+    pub(crate) codex_home: PathBuf,
+}
+
+/// 供会话导入复用的只读日志文件，只带 Agent 与路径，不碰用量缓存。
+pub(crate) struct LogFile {
+    pub(crate) agent: &'static str,
+    pub(crate) path: PathBuf,
 }
 
 fn resolve_relative(base: &Path, raw: &str) -> PathBuf {
@@ -75,6 +82,45 @@ fn resolve_sources(home: &Path, env: &impl Fn(&str) -> Option<String>) -> Source
         claude_projects: claude_config.join("projects"),
         codex_home,
     }
+}
+
+fn import_files_from_sources(sources: &Sources) -> (Vec<LogFile>, Vec<String>) {
+    let mut problems = Problems::default();
+    let mut out = Vec::new();
+    // Pi 与 Claude 只有项目目录下第一层的日志是日常会话，子代理目录属于内部记录。
+    for path in discover_pi(&sources.pi_sessions, &mut problems) {
+        if is_import_session_root(&sources.pi_sessions, &path) {
+            out.push(LogFile { agent: "pi", path });
+        }
+    }
+    for path in discover_claude(&sources.claude_projects, &mut problems) {
+        if is_import_session_root(&sources.claude_projects, &path) {
+            out.push(LogFile { agent: "claude", path });
+        }
+    }
+    for file in discover_codex(&sources.codex_home, &mut problems) {
+        out.push(LogFile { agent: "codex", path: file.path });
+    }
+    (out, problems.messages())
+}
+
+fn is_import_session_root(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|rel| rel.components().count() == 2)
+}
+
+/// 会话导入用的只读发现，沿用用量扫描的目录解析与安全遍历。
+#[cfg(not(test))]
+pub(crate) fn import_files() -> Result<(Vec<LogFile>, Vec<String>), String> {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let home = dirs::home_dir().ok_or_else(|| "找不到用户目录".to_string())?;
+    let sources = resolve_sources(&home, &env);
+    Ok(import_files_from_sources(&sources))
+}
+
+#[cfg(test)]
+pub(crate) fn import_files_in(sources: &Sources) -> (Vec<LogFile>, Vec<String>) {
+    import_files_from_sources(sources)
 }
 
 fn default_cache_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {

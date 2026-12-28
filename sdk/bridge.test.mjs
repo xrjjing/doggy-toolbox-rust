@@ -1,7 +1,7 @@
 // 由 runtime.rs 的 isolated_sdk_bridge 在全新临时 HOME 内运行，只向回环服务发送合成数据。
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdir, realpath, readFile, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, realpath, readFile, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -15,14 +15,14 @@ const bridge = fileURLToPath(new URL('./bridge.mjs', import.meta.url))
 const image = join(root, 'fixture.png')
 await writeFile(image, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'))
 const requests = []
-let mode, output, mcp = false, editing = false
+let mode, output, mcp = false, editing = false, skillFile = ''
 // 回环服务只模拟模型，写入、再编辑与计量都经过真实 SDK。每步输入分别为 10、20、30（含读 2 写 1）。
 function respond(res) {
   res.writeHead(200, {'content-type':'text/event-stream'})
-  const step = requests.length, done = step > (editing ? 2 : 1)
+  const step = requests.length, done = step > (editing ? 2 : 1), piMode = mode === 'pi' || mode === 'pi-skill'
   const content = 'approved-fixture'
-  const name = mcp ? 'mcp__fixture__echo' : mode === 'pi' ? (step === 1 ? 'write' : 'edit') : (step === 1 ? 'Write' : 'Edit')
-  const input = mcp ? {word:'hi'} : mode === 'pi' ? (step === 1 ? {path:output,content} :
+  const name = mcp ? 'mcp__fixture__echo' : piMode ? (mode === 'pi-skill' ? 'read' : step === 1 ? 'write' : 'edit') : (step === 1 ? 'Write' : 'Edit')
+  const input = mcp ? {word:'hi'} : mode === 'pi-skill' ? {path:skillFile} : piMode ? (step === 1 ? {path:output,content} :
     {path:output,edits:[{oldText:content,newText:'edited-fixture'}]}) : (step === 1 ? {file_path:output,content} :
     {file_path:output,old_string:content,new_string:'edited-fixture'})
   const send = (type, args) => res.write(`event: ${type}\ndata: ${JSON.stringify({type, ...args})}\n\n`)
@@ -33,7 +33,7 @@ function respond(res) {
     send('response.completed', {response:{id:'resp_01',status:'completed',output:[message],
       usage:{input_tokens:10,input_tokens_details:{cached_tokens:2,cache_write_tokens:1},output_tokens:3,total_tokens:13}}})
     res.end()
-  } else if (mode === 'pi') {
+  } else if (piMode) {
     const chunk = (delta, finish_reason = null, usage) => res.write(`data: ${JSON.stringify({id:`id${step}`, model:'vision', choices:[{index:0, delta, finish_reason}], usage})}\n\n`)
     chunk(done ? {role:'assistant',content:'OK'} : {role:'assistant', tool_calls:[{index:0,id:`test${step}`,type:'function',function:{name,arguments:JSON.stringify(input)}}]})
     chunk({}, done ? 'stop' : 'tool_calls', {prompt_tokens:10*step,completion_tokens:3,prompt_tokens_details:{cached_tokens:2,cache_write_tokens:1}})
@@ -72,11 +72,11 @@ await writeFile(join(pi, 'models.json'), JSON.stringify({providers: {fixture: {
 }}}))
 await writeFile(join(pi, 'settings.json'), JSON.stringify({defaultProvider: 'fixture', defaultModel: 'vision'}))
 let runId = 0
-async function run(provider, tools = false, allow = false, incomplete = false, model = undefined) {
+async function run(provider, tools = false, allow = false, incomplete = false, model = undefined, workdir = root, extraEnv = {}) {
   const sandbox = join(root, `run-${runId++}`)
   await mkdir(sandbox)
-  const child = spawn(process.execPath, [bridge], {env: {...process.env,
-    ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: 'test-key', OPENAI_API_KEY: 'other-key'}})
+  const child = spawn(process.execPath, [bridge], {cwd: workdir, env: {...process.env,
+    ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: 'test-key', OPENAI_API_KEY: 'other-key', ...extraEnv}})
   const events = []
   const timeout = setTimeout(() => child.stdin.write('{"cancel":true}\n'), 15000)
   try {
@@ -86,7 +86,8 @@ async function run(provider, tools = false, allow = false, incomplete = false, m
       assert.doesNotMatch(line, /private-fixture|test-key/)
       const e = JSON.parse(line)
       if (e.type === 'approval') {
-        if (!mcp) {
+        if (skillFile) assert.equal(e.text, `读取文件：${skillFile}`)
+        else if (!mcp) {
           assert.ok(!e.text.includes(root))
           assert.ok(e.text.includes(output.slice(root.length + 1)))
           assert.match(e.text, /预览（未执行）/)
@@ -97,6 +98,19 @@ async function run(provider, tools = false, allow = false, incomplete = false, m
         child.stdin.write(JSON.stringify({approve}) + '\n')
       }
       events.push(e)
+    }
+    return events
+  } finally {clearTimeout(timeout); child.stdin.end()}
+}
+async function listModels(sandbox, extraEnv = {}) {
+  const child = spawn(process.execPath, [bridge], {env: {...process.env, ...extraEnv}})
+  const events = []
+  const timeout = setTimeout(() => child.stdin.write('{"cancel":true}\n'), 15000)
+  try {
+    child.stdin.write(JSON.stringify({provider: 'pi', action: 'list_models', sandbox}) + '\n')
+    for await (const line of createInterface({input:child.stdout})) {
+      assert.doesNotMatch(line, /private-fixture|test-key/)
+      events.push(JSON.parse(line))
     }
     return events
   } finally {clearTimeout(timeout); child.stdin.end()}
@@ -175,6 +189,9 @@ try {
   requests.length = 0
   const codexEvents = await run(mode, true)
   assert.equal(codexEvents.at(-1).type, 'done')
+  assert.ok(!codexEvents.some(e => ['approval', 'tool'].includes(e.type)), 'Codex 传入 tools:true 仍出现工具或审批')
+  const codexTools = (requests[0].payload.tools || []).map(t => t.name || t.function?.name)
+  assert.ok(codexTools.every(name => name === 'message_user'), `Codex 传入 tools:true 仍放开工具：${codexTools.join(',')}`)
   const codexMetrics = JSON.parse(codexEvents.find(e => e.type === 'metrics').text)
   console.log(mode, codexMetrics)
   assert.deepEqual(codexMetrics, {input:10, output:3, cache_read:2, cache_write:1, mcp:0, requests:1})
@@ -263,4 +280,59 @@ try {
     assert.match(events.at(-1).text, /未配置/)
     assert.equal(requests.length, 0, '不能把环境中的 Key 发送给缺 Key 的配置服务')
   }
+  // 仅启用用户级 <pi>/skills 定义，项目技能禁用，读取仍须逐次授权。
+  await writeFile(join(pi, 'mcp.json'), JSON.stringify({mcpServers:{}}))
+  const projectDir = join(root, 'skill-project')
+  const userSkillDir = join(pi, 'skills/fixture-skill')
+  const userSkill = join(userSkillDir, 'SKILL.md')
+  const projectSkillDir = join(projectDir, '.pi/skills/project-skill')
+  await mkdir(userSkillDir, {recursive:true})
+  await mkdir(projectSkillDir, {recursive:true})
+  await writeFile(userSkill, '---\nname: fixture-skill\ndescription: 合成用户技能\n---\nSKILL_BODY_MARKER\n')
+  await writeFile(join(projectSkillDir, 'SKILL.md'), '---\nname: project-skill\ndescription: 合成项目技能\n---\nPROJECT_SKILL_BODY\n')
+  mode = undefined
+  skillFile = ''
+  requests.length = 0
+  await run('pi', false, false, false, undefined, projectDir)
+  const noToolsPayload = JSON.stringify(requests[0].payload)
+  assert.ok(!noToolsPayload.includes('fixture-skill') && !noToolsPayload.includes('project-skill'), '禁用工具时不能加载技能')
+  for (const allow of [false, true]) {
+    mode = 'pi-skill'
+    skillFile = userSkill
+    editing = false
+    mcp = false
+    requests.length = 0
+    const events = await run('pi', true, allow, false, undefined, projectDir)
+    assert.equal(events.at(-1).type, 'done')
+    assert.equal(events.filter(e => e.type === 'approval').length, 1, '读取真实技能定义需逐次授权')
+    const first = JSON.stringify(requests[0].payload)
+    assert.ok(first.includes('fixture-skill') && first.includes(userSkill), '未启用用户级技能')
+    assert.ok(!first.includes('project-skill') && !first.includes('PROJECT_SKILL_BODY'), '项目技能未被禁用')
+    const second = JSON.stringify(requests[1].payload)
+    if (allow) assert.ok(second.includes('SKILL_BODY_MARKER'), '授权后未读到真实技能定义')
+    else assert.ok(!second.includes('SKILL_BODY_MARKER') && second.includes('未获本次操作授权'), '拒绝授权后仍读到技能定义')
+  }
+  // 真实 Pi 配置存在旧版 apiKeys 且无 auth.json 时，隔离运行也不能迁移或创建用户文件。
+  const legacyPi = join(root, 'legacy-pi')
+  const legacySettings = JSON.stringify({defaultProvider: 'fixture', defaultModel: 'vision', apiKeys: {fixture: 'legacy-key'}})
+  await mkdir(legacyPi, {recursive:true})
+  await writeFile(join(legacyPi, 'models.json'), await readFile(join(pi, 'models.json'), 'utf8'))
+  await writeFile(join(legacyPi, 'settings.json'), legacySettings)
+  mode = undefined
+  skillFile = ''
+  requests.length = 0
+  const legacyEvents = await run('pi', false, false, false, undefined, root, {PI_CODING_AGENT_DIR: legacyPi})
+  assert.equal(legacyEvents.at(-1).type, 'error')
+  assert.equal(await readFile(join(legacyPi, 'settings.json'), 'utf8'), legacySettings, '隔离运行改写了真实 settings.json')
+  await assert.rejects(readFile(join(legacyPi, 'auth.json')), {code:'ENOENT'}, '隔离运行在真实目录创建了 auth.json')
+  assert.deepEqual((await readdir(legacyPi)).sort(), ['models.json', 'settings.json'], '隔离运行在真实目录留下了额外文件')
+  const modelsSandbox = join(root, 'models-sandbox')
+  await mkdir(modelsSandbox)
+  const modelEvents = await listModels(modelsSandbox, {PI_CODING_AGENT_DIR: legacyPi})
+  assert.equal(modelEvents.at(-1).type, 'done')
+  const modelNames = modelEvents.filter(e => e.type === 'model').map(e => e.text)
+  assert.ok(modelNames.includes('fixture/vision') && modelNames.includes('fixture/priced'), `隔离模型列表缺少配置模型：${modelNames.join(',')}`)
+  assert.equal(await readFile(join(legacyPi, 'settings.json'), 'utf8'), legacySettings, '读取模型改写了真实 settings.json')
+  await assert.rejects(readFile(join(legacyPi, 'auth.json')), {code:'ENOENT'}, '读取模型在真实目录创建了 auth.json')
+  assert.deepEqual((await readdir(legacyPi)).sort(), ['models.json', 'settings.json'], '读取模型在真实目录留下了额外文件')
 } finally {server.close()}

@@ -1,5 +1,5 @@
 //! 输入面板只改当前会话；未发送的新对话和复核草稿都不入库。
-use super::{Assistant, PROVIDERS, Session, Settings, pictures::Source, runtime};
+use super::{Assistant, NativeSession, PROVIDERS, Session, Settings, agent_icon, pictures::Source, runtime};
 use cpui::{Align, Color, FileDialog, Gradient, IconName as Icon, Key, Shortcut, Side, Ui};
 use std::{sync::mpsc::{Receiver, TryRecvError}, time::Duration};
 use rusqlite::Connection;
@@ -26,14 +26,18 @@ pub(super) fn folder(ui: &mut Ui<'_>, key: impl std::hash::Hash + Copy, cwd: &mu
     changed
 }
 
+type SessionKey = (usize, Option<usize>, bool);
+
 #[derive(Default)]
 pub(super) struct ModelPicker {
     draft: Session,
+    target: Option<SessionKey>,
     loaded: bool,
     models: Vec<String>,
     pending: Option<Receiver<Result<Vec<String>, String>>>,
     error: String,
     query: String,
+    pub(super) presence: agent_icon::AgentPresence,
 }
 
 impl ModelPicker {
@@ -41,6 +45,14 @@ impl ModelPicker {
         self.error.clear();
         self.loaded = true;
         self.pending = Some(runtime::list_models("pi"));
+    }
+
+    pub(super) fn ensure_agents(&mut self) {
+        self.presence.ensure(runtime::local_agent_path);
+    }
+
+    pub(super) fn refresh_agents(&mut self) {
+        self.presence.refresh(runtime::local_agent_path);
     }
 
     // 列表只提供候选，不改写输入。切换 Agent 或会话时，迟到的结果不能覆盖用户选择。
@@ -79,33 +91,79 @@ impl ModelPicker {
         });
     }
 
-    fn show(&mut self, ui: &mut Ui<'_>, session: &mut Session, settings: &Settings) -> bool {
+    fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        session: &mut Session,
+        settings: &Settings,
+        native: Option<&NativeSession>,
+        target: SessionKey,
+    ) -> bool {
+        self.ensure_agents();
+        // 已导入会话只认原 Agent；普通会话沿用当前会话保存的选择。
+        let provider = native.map_or(session.provider.as_str(), |native| native.provider.as_str());
         let model = if session.model.is_empty() { "默认模型" } else { &session.model };
         let effort = if session.effort.is_empty() { String::new() } else { format!(" · {}", session.effort) };
-        let name = PROVIDERS.iter().find(|(id, _)| *id == session.provider).map_or("Agent", |p| p.1);
-        let label = format!("{} · {model}{effort}", name.trim_end_matches(" SDK"));
+        let name = PROVIDERS.iter().find(|(id, _)| *id == provider).map_or("Agent", |p| p.1);
+        let status = self.presence.summary(provider);
+        let label = format!("{name} · {model}{effort}\n{status}");
         let short = if ui.available_width() < 520. { model.rsplit('/').next().unwrap_or(model) } else { model };
         let short = compact(short, if ui.available_width() < 520. { 14 } else { 30 });
-        let trigger = ui.button(format!("{}  {short}{effort}", name.split_whitespace().next().unwrap_or(name)))
-            .ghost().icon_end(Icon::ChevronDown).aria_label("选择模型").tooltip(&label).response();
+        let mut trigger_button = ui.button(format!("{name}  {short}{effort}"))
+            .ghost().icon_end(Icon::ChevronDown).aria_label("选择模型").tooltip(&label);
+        if let Some(icon) = agent_icon::source(provider) {
+            trigger_button = trigger_button.icon(icon);
+        }
+        let trigger = trigger_button.response();
         if trigger.clicked() {
             self.draft = session.clone();
+            if let Some(native) = native {
+                self.draft.provider = native.provider.clone();
+                self.draft.cwd = native.cwd.clone();
+            }
+            self.target = Some(target);
             self.query.clear();
         }
         let width = (ui.window_size().0 - 36.).min(408.);
         ui.popover(&trigger).side(Side::Top).align(Align::End).w(width).children(|ui| {
-            let mut agent = self.draft.provider.as_str();
-            if ui.segmented(&mut agent).w_fill().small().aria_label("会话 Agent").children(|g| {
-                for (key, label) in PROVIDERS { g.item(key, label); }
-            }) {
-                self.draft.model = settings.default_model(agent);
-                self.draft.effort.clear();
-                self.draft.provider = agent.into();
-                self.query.clear();
+            // 切换会话后旧弹层即使残留也不能把草稿应用给新会话。
+            if self.target != Some(target) {
+                ui.close_popover();
+                return false;
+            }
+            if let Some(native) = native {
+                let name = PROVIDERS.iter().find(|(id, _)| *id == native.provider).map_or("Agent", |p| p.1);
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    agent_icon::show(ui, &native.provider, 18.);
+                    ui.text(name).text_sm().font_semibold();
+                    ui.text("导入会话沿用原 Agent，不可切换").text_sm().muted().w_fill();
+                });
+            } else {
+                let mut agent = self.draft.provider.as_str();
+                if ui.segmented(&mut agent).w_fill().small().aria_label("会话 Agent").children(|g| {
+                    for (key, label) in PROVIDERS {
+                        let item = g.item(key, label);
+                        let _ = match agent_icon::source(key) {
+                            Some(icon) => item.icon(icon),
+                            None => item,
+                        };
+                    }
+                }) {
+                    self.draft.model = settings.default_model(agent);
+                    self.draft.effort.clear();
+                    self.draft.provider = agent.into();
+                    self.query.clear();
+                }
+            }
+            agent_icon::availability(ui, &self.draft.provider, &self.presence);
+            if ui.button("重新检测本机 Agent").icon(Icon::Refresh).small().ghost().clicked() {
+                self.refresh_agents();
+                ui.request_repaint();
             }
             let pi = self.draft.provider == "pi";
             if pi { self.candidates(ui); }
-            ui.text_input(&mut self.draft.model).w_fill().clearable().aria_label("模型标识")
+            let model_icon = agent_icon::source(&self.draft.provider).unwrap_or_else(|| Icon::Sparkle.into());
+            ui.text_input(&mut self.draft.model).w_fill().icon(model_icon).clearable().aria_label("模型标识")
                 .placeholder(if pi { "provider/model，留空使用默认模型" } else { "模型名称，留空使用默认模型" });
             ui.separator();
             ui.text("思考强度").text_sm().font_semibold();
@@ -120,9 +178,14 @@ impl ModelPicker {
             });
             ui.row().w_fill().items_center().gap(6).children(|ui| {
                 ui.text("仅当前对话 · 按模型能力生效").text_sm().muted().w_fill();
-                if ui.button("应用模型").primary().small().clicked() {
+                if ui.button("应用模型").icon(Icon::Check).primary().small().clicked() {
                     self.draft.model = self.draft.model.trim().to_string();
+                    if let Some(native) = native {
+                        self.draft.provider = native.provider.clone();
+                        self.draft.cwd = native.cwd.clone();
+                    }
                     session.clone_from(&self.draft);
+                    self.target = None;
                     ui.close_popover();
                     return true;
                 }
@@ -270,6 +333,7 @@ impl Assistant {
             let t = ui.theme();
             let base = if t.is_dark() { t.surface.mix(t.background, 0.4) } else { t.surface.mix(t.muted, 0.7) };
             let mut session = self.session();
+            let native = self.chat().native_session();
             let mut changed = false;
             let shortcut = Shortcut::command(Key::Enter);
             let mut send = false;
@@ -309,7 +373,7 @@ impl Assistant {
                         }
                         ui.spacer();
                         if !running {
-                            changed |= self.picker.show(ui, &mut session, &self.settings);
+                            changed |= self.picker.show(ui, &mut session, &self.settings, native.as_ref(), key);
                         }
                         if let Some(flight) = &mut self.run {
                             if running { progress(ui, flight); }
@@ -354,9 +418,19 @@ impl Assistant {
                         }
                     });
                     if self.workspace.options && !running {
-                        changed |= folder(ui, ("ai-chat-folder", key), &mut session.cwd);
-                        if self.reviewing || session.provider == "codex" || session.cwd.trim().is_empty() {
-                            ui.text(if self.reviewing { "复核草稿不启用工具" } else if session.provider == "codex" { "Codex SDK 不支持逐次审批，工具已关闭" } else { "选择工作目录后可启用工具" }).text_sm().muted();
+                        if let Some(native) = &native {
+                            let cwd = if native.cwd.trim().is_empty() { "未记录原工作目录" } else { native.cwd.as_str() };
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.icon(Icon::Folder).size(14).text_color(t.muted_foreground);
+                                ui.text(cwd).text_sm().w_fill().truncate().tooltip(cwd);
+                            });
+                            ui.text("导入会话继续原会话，原工作目录只读。").text_sm().muted().w_fill();
+                        } else {
+                            changed |= folder(ui, ("ai-chat-folder", key), &mut session.cwd);
+                        }
+                        let cwd = native.as_ref().map_or(session.cwd.as_str(), |native| native.cwd.as_str());
+                        if self.reviewing || session.provider == "codex" || cwd.trim().is_empty() {
+                            ui.text(if self.reviewing { "复核草稿不启用工具" } else if session.provider == "codex" { "Codex 仅支持对话，工具已关闭" } else { "选择工作目录后可启用工具" }).text_sm().muted();
                         } else {
                             ui.switch(&mut self.chat_mut().use_tools, "启用工具与 MCP，每次操作单独确认");
                         }
@@ -376,6 +450,9 @@ impl Assistant {
                 });
             });
             if changed {
+                if session.provider == "codex" {
+                    self.chat_mut().use_tools = false;
+                }
                 let previous = self.chat_mut().session.replace(session);
                 // 保存失败时，下一次发送仍使用原会话的目录和模型。
                 if self.active.is_some() && !self.save(db) {

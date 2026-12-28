@@ -1,7 +1,7 @@
 //! 消息阅读区。用户消息靠右，Agent 回答保持无大框正文；历史轮次只读。
 mod markdown;
 
-use super::{Turn, empty_hint, pictures};
+use super::{PROVIDERS, Turn, agent_icon, empty_hint, pictures};
 use cpui::{IconName as Icon, Ui};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -189,8 +189,15 @@ impl View {
                                     let agent = if turn.provider.is_empty() { "Agent" } else { &turn.provider };
                                     let t = ui.theme();
                                     ui.row().w_fill().gap(7).items_center().children(|ui| {
-                                        ui.icon(Icon::Sparkle).size(16).text_color(t.accent);
-                                        ui.text(agent).font_semibold();
+                                        if let Some((id, name)) = PROVIDERS.iter().find(|(id, _)| *id == turn.provider) {
+                                            if !agent_icon::show(ui, id, 16.) {
+                                                ui.icon(Icon::Sparkle).size(16).text_color(t.accent);
+                                            }
+                                            ui.text(*name).font_semibold();
+                                        } else {
+                                            ui.icon(Icon::Sparkle).size(16).text_color(t.accent);
+                                            ui.text(agent).font_semibold();
+                                        }
                                         if !turn.effort.is_empty() {
                                             ui.text(format!("思考 · {}", turn.effort)).text_sm().muted()
                                                 .tooltip("本轮请求的强度，实际支持范围由模型决定");
