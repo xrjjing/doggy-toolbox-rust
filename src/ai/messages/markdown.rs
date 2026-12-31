@@ -46,11 +46,9 @@ struct Palette {
     number: Color,
     key: Color,
     gutter: Color,
-    gutter_bg: Color,
-    code_bg: Color,
 }
 
-/// 代码块主体底色，卡片顶栏与底部共用同一底色。
+/// 代码块卡片底色，由外层卡片统一绘制一次；正文两条布局保持透明，避免重复铺底遮边。
 pub(super) fn code_background(t: &Theme) -> Color {
     if t.is_dark() {
         t.background.mix(t.surface, 0.55)
@@ -61,7 +59,6 @@ pub(super) fn code_background(t: &Theme) -> Color {
 
 impl Palette {
     fn from_theme(t: &Theme) -> Self {
-        let code_bg = code_background(t);
         if t.is_dark() {
             Self {
                 keyword: Color::hex(0xc084fc),
@@ -70,9 +67,7 @@ impl Palette {
                 comment: t.muted_foreground.alpha(0.85),
                 number: Color::hex(0xfbbf24),
                 key: Color::hex(0x38bdf8),
-                gutter: t.muted_foreground.alpha(0.62),
-                gutter_bg: t.muted.alpha(0.32),
-                code_bg,
+                gutter: t.muted_foreground.alpha(0.46),
             }
         } else {
             Self {
@@ -82,9 +77,7 @@ impl Palette {
                 comment: t.muted_foreground.alpha(0.88),
                 number: Color::hex(0xb45309),
                 key: Color::hex(0x0369a1),
-                gutter: t.muted_foreground.alpha(0.68),
-                gutter_bg: t.muted.alpha(0.55),
-                code_bg,
+                gutter: t.muted_foreground.alpha(0.52),
             }
         }
     }
@@ -464,10 +457,8 @@ fn tokenize_line<'a>(line: &'a str, lang: Lang) -> Vec<(&'a str, TokenKind)> {
     out
 }
 
-/// 渲染代码块主体：左侧等宽表格数字行号列 + 右侧水平可滚语法高亮代码区。
-/// 每行各自占一行容器并共用精确行高，避免 `rich_text.truncate()` 把多行折叠为单行；
-/// 同时按最长行像素宽放进横向滚动容器，保证长行不折行、不撑破窄屏布局且逐行可选中。
-pub(super) fn code_block(ui: &mut Ui<'_>, raw_language: &str, code: &str) {
+/// 横向滚动时固定行号列，软换行时按每个逻辑行的实际高度排版。
+pub(super) fn code_block_mode(ui: &mut Ui<'_>, raw_language: &str, code: &str, wrap: bool) {
     let t = ui.theme();
     let palette = Palette::from_theme(&t);
     let lang = detect_lang(raw_language);
@@ -490,19 +481,32 @@ pub(super) fn code_block(ui: &mut Ui<'_>, raw_language: &str, code: &str) {
     let gutter_w = (digits as f32) * (t.font_size_sm * 0.64) + 16.0;
     let line_h = code_line_height(&t);
 
+    if wrap {
+        // 行号跟随逻辑行，长标识符按代码区宽度换行，不把后续行号挤到上一行。
+        ui.column().w_fill().py(10).gap(0).children(|ui| {
+            for (i, line) in lines.iter().enumerate() {
+                ui.row().w_fill().overflow_hidden().pl(gutter_w + 12.).pr(12).children(|ui| {
+                    ui.column().absolute().left(8).top(0).w(gutter_w - 16.).children(|ui| {
+                        ui.text((i + 1).to_string()).mono().text_sm().line_height(line_h)
+                            .tabular_nums(true).text_align(Align::End).text_color(palette.gutter).w_fill();
+                    });
+                    code_line(ui, line, lang, &palette, line_h, true);
+                });
+            }
+        });
+        return;
+    }
     ui.row()
         .w_fill()
         .gap(0)
-        .bg(palette.code_bg)
         .items_stretch()
         .children(|ui| {
-            // 左侧行号列（独立不参与代码文本选中）
+            // 左侧行号列（独立不参与代码文本选中），只靠弱化字色定位，不加色块干扰正文。
             ui.column()
                 .w(gutter_w)
                 .px(8)
                 .py(10)
                 .gap(0)
-                .bg(palette.gutter_bg)
                 .children(|ui| {
                     for n in 1..=line_count {
                         ui.text(n.to_string())
@@ -516,8 +520,6 @@ pub(super) fn code_block(ui: &mut Ui<'_>, raw_language: &str, code: &str) {
                     }
                 });
 
-            // 右侧高亮代码区：外层为水平滚动容器，内部逐行使用单行 `rich_text`，
-            // 长行可横向滚动且不被窄窗口挤压或截断。
             ui.scroll()
                 .flex_row()
                 .w_fill()
@@ -525,32 +527,38 @@ pub(super) fn code_block(ui: &mut Ui<'_>, raw_language: &str, code: &str) {
                 .children(|ui| {
                     ui.column().px(12).py(10).gap(0).children(|ui| {
                         for line in &lines {
-                            if line.is_empty() {
-                                ui.text(" ")
-                                    .mono()
-                                    .text_sm()
-                                    .line_height(line_h);
-                            } else {
-                                ui.rich_text::<()>(|rt| {
-                                    for (slice, kind) in tokenize_line(line, lang) {
-                                        let run = rt.text(slice).mono();
-                                        if let Some(color) = palette.color(kind) {
-                                            let run = run.text_color(color);
-                                            if kind == TokenKind::Comment {
-                                                run.italic();
-                                            }
-                                        }
-                                    }
-                                })
-                                .text_sm()
-                                .line_height(line_h)
-                                .truncate()
-                                .selectable();
-                            }
+                            code_line(ui, line, lang, &palette, line_h, false);
                         }
                     });
                 });
         });
+}
+
+fn code_line(ui: &mut Ui<'_>, line: &str, lang: Lang, palette: &Palette, line_h: f32, wrap: bool) {
+    if line.is_empty() {
+        ui.text(" ").mono().text_sm().line_height(line_h);
+        return;
+    }
+    let rt = ui.rich_text::<()>(|rt| {
+        for (slice, kind) in tokenize_line(line, lang) {
+            let run = rt.text(slice).mono();
+            if let Some(color) = palette.color(kind) {
+                let run = run.text_color(color);
+                if kind == TokenKind::Comment {
+                    run.italic();
+                }
+            }
+        }
+    })
+    .text_sm()
+    .line_height(line_h)
+    .selectable();
+    if wrap {
+        // Grow 会保留最长单词的最小宽度，按容器比例才能让长标识符换行。
+        rt.w(cpui::Sizing::Percent(1.0));
+    } else {
+        rt.truncate();
+    }
 }
 
 fn classify(line: &str) -> Line<'_> {
@@ -735,7 +743,7 @@ fn prose_and_code_sizes_follow_theme_font_size_and_text_scale() {
                 prose(ui, "\n# Heading text");
                 prose(ui, "Lead line\n# Sub heading");
                 ui.text("let x = 42;").mono();
-                code_block(ui, "rs", "let x = 42;");
+                code_block_mode(ui, "rs", "let x = 42;", false);
             });
         }
     }
@@ -843,7 +851,7 @@ fn code_block_renders_multiline_and_long_line_without_overflow_in_both_themes() 
     impl App for CodeApp {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             ui.column().w(420).h_fill().p(12).children(|ui| {
-                code_block(ui, "rs", &self.code);
+                code_block_mode(ui, "rs", &self.code, false);
             });
         }
     }

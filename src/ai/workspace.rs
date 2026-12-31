@@ -1,7 +1,7 @@
 //! 侧栏和消息区分别滚动；标题和输入面板不进入滚动容器。
 use super::import::DIALOG;
 use super::{Assistant, Chat, agent_icon};
-use cpui::{Align, IconName as Icon, Ui};
+use cpui::{Align, Color, IconName as Icon, Theme, Ui};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -26,6 +26,20 @@ impl Workspace {
         self.more = false;
         self.options = false;
     }
+}
+
+// 会话侧栏与主导航同源：浅色柔白微透、深色石墨黑，叠在整窗壁纸之上并保持正文对比。
+fn sidebar_surface(t: Theme) -> Color {
+    if t.is_dark() {
+        Color::hex(0x0c0d0f).alpha(0.48)
+    } else {
+        t.surface.mix(t.background, 0.34).alpha(0.58)
+    }
+}
+
+// 侧栏与对话区之间沿用主导航的 1px 细线，不额外给卡片加粗描边。
+fn sidebar_edge(t: Theme) -> Color {
+    t.border.alpha(if t.is_dark() { 0.68 } else { 0.85 })
 }
 
 /// 项目树节点显示名：完整路径保留在提示中，列表行优先展示末级目录名。
@@ -79,6 +93,7 @@ impl Assistant {
                 ui.column()
                     .fill()
                     .gap(10).p(16)
+                    .bg(sidebar_surface(t))
                     .children(|ui| self.sidebar(ui, db, false));
                 return;
             }
@@ -86,14 +101,15 @@ impl Assistant {
                 ui.column()
                     .w(248)
                     .h_fill()
-                    .gap(10)
-                    .px(12).py(16)
-                    .bg(t.surface.mix(t.background, 0.35).alpha(0.54))
+                    .gap(8)
+                    .px(12).pt(16).pb(12)
+                    .bg(sidebar_surface(t))
                     .children(|ui| self.sidebar(ui, db, true));
+                ui.column().w(1).h_fill().bg(sidebar_edge(t)).children(|_| {});
             }
             ui.key("conversation", |ui| {
                 ui.column().fill().items_center().children(|ui| {
-                    ui.column().fill().max_w(920).px(if wide { 26 } else { 12 }).py(18).gap(10).children(|ui| {
+                    ui.column().fill().max_w(920).px(if wide { 24 } else { 12 }).pt(16).pb(16).gap(10).children(|ui| {
                         open_settings = self.header(ui, db, wide);
                         ui.column()
                             .fill()
@@ -106,7 +122,10 @@ impl Assistant {
                                 .truncate()
                                 .tooltip(&self.notice);
                         }
-                        self.composer(ui, db);
+                        ui.column().w_fill().gap(0).children(|ui| {
+                            ui.key(("queue", self.active), |ui| self.queued_messages(ui, db));
+                            self.composer(ui, db);
+                        });
                     });
                 });
             });
@@ -116,8 +135,8 @@ impl Assistant {
     }
 
     fn sidebar(&mut self, ui: &mut Ui<'_>, db: &Connection, wide: bool) {
-        ui.row().w_fill().items_center().drag_window().children(|ui| {
-            ui.text("项目会话").font_semibold().text_size(16).w_fill();
+        ui.row().w_fill().items_center().gap(8).drag_window().children(|ui| {
+            ui.text("项目会话").font_semibold().text_size(15).w_fill();
             if ui
                 .button(if wide {
                     "收起会话栏"
@@ -232,7 +251,7 @@ impl Assistant {
                 .map(String::as_str)
                 .unwrap_or(path)
         });
-        ui.scroll().fill().gap(4).scrollbar_gutter().children(|ui| {
+        ui.scroll().fill().gap(8).scrollbar_gutter().children(|ui| {
             if groups.is_empty() {
                 ui.text(if !query.is_empty() {
                     "没有匹配的对话"
@@ -263,134 +282,149 @@ impl Assistant {
                     } else {
                         label
                     };
-                    // 项目树头行：折叠箭头 + 文件夹图标 + 项目名 + 计数 + 就地新建对话按钮。
-                    ui.row()
-                        .w_fill()
-                        .gap(4)
-                        .px(4)
-                        .py(3)
-                        .rounded_md()
-                        .bg(header_bg)
-                        .items_center()
-                        .children(|ui| {
-                            let toggle = if folded { "展开" } else { "收起" };
-                            if ui
-                                .button(toggle)
-                                .icon(if folded { Icon::ChevronRight } else { Icon::ChevronDown })
-                                .icon_only()
-                                .tooltip(format!("{toggle}项目 {full}"))
-                                .aria_label(format!("{toggle}项目 {label}"))
-                                .small()
-                                .ghost()
-                                .disabled(!query.is_empty())
-                                .clicked()
-                            {
-                                if folded {
-                                    self.workspace.folded.remove(path);
-                                } else {
-                                    self.workspace.folded.insert(path.to_owned());
-                                }
-                            }
-                            ui.icon(Icon::Folder).size(14).text_color(t.muted_foreground);
-                            ui.text(shown)
-                                .w_fill()
-                                .truncate()
-                                .text_sm()
-                                .font_semibold()
-                                .tooltip(full);
-                            ui.text(items.len().to_string()).text_sm().muted();
-                            if !self.show_archived
-                                && ui
-                                    .button("新建对话")
-                                    .icon(Icon::Plus)
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        // 项目树头行：折叠箭头 + 文件夹图标 + 项目名 + 计数 + 就地新建对话按钮。
+                        ui.row()
+                            .w_fill()
+                            .gap(2)
+                            .px(4)
+                            .py(2)
+                            .rounded_md()
+                            .bg(header_bg)
+                            .items_center()
+                            .children(|ui| {
+                                let toggle = if folded { "展开" } else { "收起" };
+                                if ui
+                                    .button(toggle)
+                                    .icon(if folded { Icon::ChevronRight } else { Icon::ChevronDown })
                                     .icon_only()
-                                    .tooltip(format!("在「{full}」新建对话"))
-                                    .aria_label(format!("在项目 {full} 新建对话"))
+                                    .tooltip(format!("{toggle}项目 {full}"))
+                                    .aria_label(format!("{toggle}项目 {label}"))
                                     .small()
                                     .ghost()
+                                    .disabled(!query.is_empty())
                                     .clicked()
-                            {
-                                new_in_project = Some(path.to_owned());
-                            }
-                        });
-                    if folded {
-                        return;
-                    }
-                    // 缩进子树：细竖引导线 + 缩进对话行，直观体现项目-对话层级。
-                    ui.row().w_fill().pl(10).gap(6).items_stretch().children(|ui| {
-                        ui.column()
-                            .w(1)
-                            .my(2)
-                            .bg(t.border.alpha(0.75))
-                            .children(|_| {});
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            for &i in items {
-                                let chat = &self.history[i];
-                                let title = chat.label();
-                                let archived = chat.archived;
-                                let provider = chat
-                                    .session
-                                    .as_ref()
-                                    .map_or(self.settings.provider.as_str(), |s| s.provider.as_str());
-                                let agent = agent_icon::source(provider).unwrap_or(Icon::MessageSquare.into());
-                                ui.key(i, |ui| {
-                                    ui.row().w_fill().items_center().gap(4).children(|ui| {
-                                        if let Some(run) = self.run.as_ref().filter(|r| r.owner == i) {
-                                            let color = if run.approval.is_some() { t.warning } else { t.accent };
-                                            ui.column().w(7).h(7).rounded_full().bg(color).children(|_| {});
-                                        }
-                                        // 导航项会按实际剩余宽度省略长标题，悬停仍能看到全名。
-                                        let mut current = self.active;
-                                        if ui
-                                            .sidebar_item(&mut current, Some(i), title)
-                                            .icon(agent)
-                                            .tooltip(title)
-                                            .clicked()
-                                        {
-                                            selected = Some(i);
-                                        }
-                                        // 每行直接提供归档/恢复和删除，标签带标题以区分非当前行。
-                                        let action = if archived { "恢复" } else { "归档" };
-                                        if ui
-                                            .button(action)
-                                            .icon(if archived { Icon::RotateCcw } else { Icon::Archive })
-                                            .icon_only()
-                                            .small()
-                                            .ghost()
-                                            .disabled(busy)
-                                            .tooltip(action)
-                                            .aria_label(format!("{action} {title}"))
-                                            .clicked()
-                                        {
-                                            archive_toggle = Some(i);
-                                        }
-                                        if ui
-                                            .button("删除")
-                                            .icon(Icon::Trash)
-                                            .icon_only()
-                                            .small()
+                                {
+                                    if folded {
+                                        self.workspace.folded.remove(path);
+                                    } else {
+                                        self.workspace.folded.insert(path.to_owned());
+                                    }
+                                }
+                                ui.icon(Icon::Folder).size(14).text_color(t.muted_foreground);
+                                ui.text(shown)
+                                    .w_fill()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .tooltip(full);
+                                ui.text(items.len().to_string()).text_sm().muted();
+                                if !self.show_archived
+                                    && ui
+                                        .button("新建对话")
+                                        .icon(Icon::Plus)
+                                        .icon_only()
+                                        .tooltip(format!("在「{full}」新建对话"))
+                                        .aria_label(format!("在项目 {full} 新建对话"))
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                {
+                                    new_in_project = Some(path.to_owned());
+                                }
+                            });
+                        if folded {
+                            return;
+                        }
+                        // 缩进子树：细分隔线 + 缩进对话行，直观体现项目-对话层级。
+                        ui.row().w_fill().pl(8).gap(6).items_stretch().children(|ui| {
+                            ui.column()
+                                .w(1)
+                                .my(3)
+                                .bg(t.border.alpha(0.7))
+                                .children(|_| {});
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                for &i in items {
+                                    let chat = &self.history[i];
+                                    let title = chat.label();
+                                    let archived = chat.archived;
+                                    let provider = chat
+                                        .session
+                                        .as_ref()
+                                        .map_or(self.settings.provider.as_str(), |s| s.provider.as_str());
+                                    let agent = agent_icon::source(provider).unwrap_or(Icon::MessageSquare.into());
+                                    ui.key(i, |ui| {
+                                        ui.row().w_fill().items_center().gap(2).children(|ui| {
+                                            let dot = self.run.as_ref().filter(|r| r.owner == i).map(|run| {
+                                                if run.approval.is_some() { t.warning } else { t.accent }
+                                            });
+                                            if let Some(color) = dot {
+                                                ui.column()
+                                                    .w(6)
+                                                    .h(6)
+                                                    .rounded_full()
+                                                    .bg(color)
+                                                    .children(|_| {});
+                                            }
+                                            // 导航项会按实际剩余宽度省略长标题，悬停仍能看到全名。
+                                            // 选中行沿用主导航的强调色底，与用户主题联动。
+                                            let mut row_theme = t;
+                                            if self.active == Some(i) {
+                                                row_theme.muted = t.surface.mix(t.accent, if t.is_dark() { 0.26 } else { 0.16 });
+                                            }
+                                            let mut current = self.active;
+                                            let clicked = ui.with_theme(row_theme, |ui| {
+                                                ui.sidebar_item(&mut current, Some(i), title)
+                                                    .icon(agent)
+                                                    .tooltip(title)
+                                                    .clicked()
+                                            });
+                                            if clicked {
+                                                selected = Some(i);
+                                            }
+                                            // 每行直接提供归档/恢复和删除，标签带标题以区分非当前行。
+                                            let action = if archived { "恢复" } else { "归档" };
+                                            if ui
+                                                .button(action)
+                                                .icon(if archived { Icon::RotateCcw } else { Icon::Archive })
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .disabled(busy)
+                                                .tooltip(action)
+                                                .aria_label(format!("{action} {title}"))
+                                                .clicked()
+                                            {
+                                                archive_toggle = Some(i);
+                                            }
+                                            if ui
+                                                .button("删除")
+                                                .icon(Icon::Trash)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .disabled(busy)
+                                                .tooltip("删除")
+                                                .aria_label(format!("删除 {title}"))
+                                                .clicked()
+                                            {
+                                                ui.open_dialog(("delete-chat-row", self.workspace.generation, i));
+                                            }
+                                        });
+                                        let dialog = ("delete-chat-row", self.workspace.generation, i);
+                                        let confirmed = ui
+                                            .alert_dialog(dialog, "删除这段对话？")
+                                            .description("再次点击「确认删除」将移除该对话及其全部消息，无法恢复。")
+                                            .cancel("取消")
+                                            .confirm("确认删除")
                                             .danger()
-                                            .disabled(busy)
-                                            .tooltip("删除")
-                                            .aria_label(format!("删除 {title}"))
-                                            .clicked()
-                                        {
-                                            ui.open_dialog(("delete-chat-row", self.workspace.generation, i));
+                                            .confirmed();
+                                        if confirmed && !busy {
+                                            delete_confirmed = Some(i);
                                         }
                                     });
-                                    let dialog = ("delete-chat-row", self.workspace.generation, i);
-                                    let confirmed = ui
-                                        .alert_dialog(dialog, "删除这段对话？")
-                                        .description("再次点击「确认删除」将移除该对话及其全部消息，无法恢复。")
-                                        .cancel("取消")
-                                        .confirm("确认删除")
-                                        .danger()
-                                        .confirmed();
-                                    if confirmed && !busy {
-                                        delete_confirmed = Some(i);
-                                    }
-                                });
-                            }
+                                }
+                            });
                         });
                     });
                 });
@@ -469,6 +503,7 @@ impl Assistant {
     }
 
     fn header(&mut self, ui: &mut Ui<'_>, db: &Connection, wide: bool) -> bool {
+        let t = ui.theme();
         let open_settings = ui.row().w_fill().items_center().gap(6).drag_window().children(|ui| {
             if !wide || self.workspace.collapsed {
                 if ui
@@ -484,7 +519,7 @@ impl Assistant {
                         self.workspace.history_open = true;
                     }
                 }
-                if ui.button("新对话").small().outline().clicked() {
+                if ui.button("新对话").icon(Icon::Plus).small().outline().clicked() {
                     self.select_chat(None, false);
                 }
             }
@@ -531,27 +566,36 @@ impl Assistant {
             let mut save_title = false;
             let mut toggle_archive = false;
             let dialog = ("delete-chat", self.workspace.generation, i);
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text_input(&mut self.workspace.title_draft).small().w_fill();
-                save_title = ui.button("保存标题").small().outline().clicked();
-            });
-            ui.row().w_fill().flex_wrap().gap(6).children(|ui| {
-                if ui.button("复制 Markdown").small().ghost().clicked() {
-                    ui.copy_text(self.history[i].markdown());
-                }
-                if ui
-                    .button(if archived { "恢复" } else { "归档" })
-                    .small()
-                    .outline()
-                    .disabled(busy)
-                    .clicked()
-                {
-                    toggle_archive = true;
-                }
-                if ui.button("删除").small().danger().disabled(busy).clicked() {
-                    ui.open_dialog(dialog);
-                }
-            });
+            ui.column()
+                .w_fill()
+                .gap(8)
+                .p(10)
+                .rounded(14)
+                .bg(t.surface.mix(t.background, 0.25).alpha(if t.is_dark() { 0.78 } else { 0.82 }))
+                .border(1, t.border.alpha(0.85))
+                .children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text_input(&mut self.workspace.title_draft).small().w_fill();
+                        save_title = ui.button("保存标题").small().outline().clicked();
+                    });
+                    ui.row().w_fill().flex_wrap().gap(6).children(|ui| {
+                        if ui.button("复制 Markdown").small().ghost().clicked() {
+                            ui.copy_text(self.history[i].markdown());
+                        }
+                        if ui
+                            .button(if archived { "恢复" } else { "归档" })
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .clicked()
+                        {
+                            toggle_archive = true;
+                        }
+                        if ui.button("删除").small().danger().disabled(busy).clicked() {
+                            ui.open_dialog(dialog);
+                        }
+                    });
+                });
             // 危险确认默认聚焦取消，避免连续回车误删。
             let remove = ui.alert_dialog(dialog, "删除这段对话？")
                 .description("再次点击「确认删除」将移除该对话及其全部消息，无法恢复。")
@@ -573,10 +617,10 @@ impl Assistant {
 
     fn conversation(&mut self, ui: &mut Ui<'_>, db: &Connection) {
         if let Some(i) = self.active {
-            let running = self.run.as_ref().is_some_and(|r| r.owner == i);
+            let activity = self.run.as_ref().filter(|r| r.owner == i).map(super::Flight::status);
             let chat = &mut self.history[i];
             if ui.key(("messages", self.workspace.generation, i), |ui| {
-                chat.view.show(ui, &chat.turns, running, &mut chat.draft, &mut chat.pictures, &mut self.thumbs, db, self.settings.folds)
+                chat.view.show(ui, &chat.turns, &mut chat.draft, &mut chat.pictures, &mut self.thumbs, db, self.settings.folds, activity)
             }) {
                 self.focus_input = true;
             }
@@ -593,20 +637,22 @@ impl Assistant {
             );
         } else {
             let t = ui.theme();
-            ui.column().fill().justify_center().items_center().gap(14).children(|ui| {
-                ui.column().w(54).h(54).rounded(18).items_center().justify_center()
-                    .bg(t.surface.mix(t.accent, 0.12)).children(|ui| {
-                        ui.icon(Icon::Sparkle).size(28).text_color(t.accent);
+            ui.column().fill().justify_center().items_center().gap(12).children(|ui| {
+                ui.column().w(48).h(48).rounded(16).items_center().justify_center()
+                    .bg(t.accent.alpha(if t.is_dark() { 0.16 } else { 0.10 })).children(|ui| {
+                        ui.icon(Icon::Sparkle).size(26).text_color(t.accent);
                     });
-                ui.text("今天想解决什么问题？").text_size(24).font_semibold();
-                ui.text(if !self.new_chat.draft.is_empty() || !self.new_chat.pictures.empty() {
-                    "补充问题细节，确认后发送。"
-                } else if self.history.is_empty() {
-                    "还没有对话，试试从下面的示例开始。"
-                } else {
-                    "从历史会话继续，或在下方开始新对话。"
-                })
-                    .text_sm().muted().w_fill().text_align(Align::Center);
+                ui.text("今天想解决什么问题？").text_size(22).font_semibold();
+                ui.column().max_w(420).items_center().children(|ui| {
+                    ui.text(if !self.new_chat.draft.is_empty() || !self.new_chat.pictures.empty() {
+                        "补充问题细节，确认后发送。"
+                    } else if self.history.is_empty() {
+                        "还没有对话，试试从下面的示例开始。"
+                    } else {
+                        "从历史会话继续，或在下方开始新对话。"
+                    })
+                        .text_sm().muted().w_fill().text_align(Align::Center);
+                });
                 if self.new_chat.draft.is_empty() && self.new_chat.pictures.empty() {
                     ui.row().gap(8).flex_wrap().children(|ui| {
                         for (icon, label, prompt) in [

@@ -237,6 +237,11 @@ pub(super) struct NativeSession {
     pub cwd: String,
 }
 
+struct QueuedMessage {
+    text: String,
+    images: Vec<pictures::Picture>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Chat {
     title: String,
@@ -249,6 +254,10 @@ struct Chat {
     // 只跟随本次打开的会话，不写入历史、备份或模型上下文。
     #[serde(skip)]
     draft: String,
+    #[serde(skip)]
+    queue: std::collections::VecDeque<QueuedMessage>,
+    #[serde(skip)]
+    queue_paused: bool,
     #[serde(skip)]
     pictures: pictures::Pictures,
     // 仅本次打开的会话可手动授权，备份、重启和工具复核均不继承。
@@ -308,15 +317,15 @@ struct Flight {
     owner: usize,
     started: Instant,
     stopping: bool,
-    phase: &'static str,
+    phase: String,
     approval: Option<String>,
     // SDK 延迟读取图片，必须保留到停止或完成。
     _images: Vec<std::sync::Arc<tempfile::NamedTempFile>>,
 }
 
 impl Flight {
-    fn status(&self) -> &'static str {
-        if self.stopping { "正在停止" } else if self.approval.is_some() { "等待授权" } else { self.phase }
+    fn status(&self) -> &str {
+        if self.stopping { "正在停止" } else if self.approval.is_some() { "等待你审批工具操作" } else { &self.phase }
     }
 }
 
@@ -360,7 +369,7 @@ impl Assistant {
             ..Self::default()
         })
     }
-    pub fn status(&self) -> Option<&'static str> {
+    pub fn status(&self) -> Option<&str> {
         self.run.as_ref().map(Flight::status)
     }
     pub fn busy(&self) -> bool {
@@ -428,11 +437,15 @@ impl Assistant {
     fn draft_mut(&mut self) -> &mut String {
         &mut self.chat_mut().draft
     }
+    #[cfg(test)]
     fn prompt(&self, input: &str, before: usize) -> String {
+        self.prompt_for(self.active, input, before)
+    }
+    fn prompt_for(&self, owner: Option<usize>, input: &str, before: usize) -> String {
         let mut prompt = self.settings.system.clone();
         // 三家 SDK 都收到单条输入，明确标出旧指令的范围，避免追问时重复执行。
         let mut has_history = false;
-        if let Some(i) = self.active {
+        if let Some(i) = owner {
             for t in self.history[i]
                 .turns
                 .iter()
@@ -474,28 +487,68 @@ impl Assistant {
             .map(|turn| (turn.question.clone(), turn.images.clone()))
             .ok_or("该轮无法重试")?;
         // 只截取发给模型的上下文；原回答和后续轮次始终保留，重试结果作为新一轮追加。
-        self.start(db, question, index, images)
+        self.start(db, Some(owner), question, index, images)
     }
 
     fn send(&mut self, db: &Connection) -> Result<(), String> {
-        let chat = self.chat_mut();
+        let chat = self.chat();
         if chat.pictures.busy() { return Err("请等待图片处理完成".into()); }
-        let input = if chat.draft.trim().is_empty() && !chat.pictures.items.is_empty() {
-            "请识别并描述图片内容。".into()
-        } else { chat.draft.clone() };
+        if chat.draft.trim().is_empty() && chat.pictures.empty() { return Ok(()); }
+        if let Some(flight) = &self.run {
+            if Some(flight.owner) != self.active || !self.allowed("chat") {
+                return Err("请先返回生成中的对话".into());
+            }
+            let chat = self.chat_mut();
+            chat.queue.push_back(QueuedMessage {
+                text: std::mem::take(&mut chat.draft),
+                images: std::mem::take(&mut chat.pictures.items),
+            });
+            self.focus_input = true;
+            self.notice.clear();
+            return Ok(());
+        }
+        let text = chat.draft.clone();
         let images = chat.pictures.items.clone();
-        self.start(db, input, usize::MAX, images)
+        self.start(db, self.active, text, usize::MAX, images)?;
+        let chat = self.chat_mut();
+        chat.draft.clear();
+        chat.pictures.items.clear();
+        if self.active.is_none() {
+            let chat = self.chat_mut();
+            chat.session = None;
+            chat.use_tools = false;
+            self.select_chat(Some(self.history.len() - 1), false);
+        }
+        self.focus_input = true;
+        Ok(())
     }
-    fn start(&mut self, db: &Connection, input: String, before: usize, mut images: Vec<pictures::Picture>) -> Result<(), String> {
+
+    fn send_queued(&mut self, db: &Connection, owner: usize) {
+        let Some(item) = self.history[owner].queue.front() else { return };
+        let result = self.start(db, Some(owner), item.text.clone(), usize::MAX, item.images.clone());
+        let chat = &mut self.history[owner];
+        chat.queue_paused = result.is_err();
+        match result {
+            Ok(()) => { chat.queue.pop_front(); }
+            Err(e) => self.notice = format!("排队消息未发送：{e}"),
+        }
+    }
+
+    fn start(&mut self, db: &Connection, owner: Option<usize>, mut input: String, before: usize, mut images: Vec<pictures::Picture>) -> Result<(), String> {
+        if input.trim().is_empty() && !images.is_empty() {
+            input = "请识别并描述图片内容。".into();
+        }
         if self.busy() || !self.allowed("chat") || input.trim().is_empty() {
             return Err("请开启对话并输入问题".into());
         }
-        let session = self.session();
+        // 队列归属运行中的会话，不能借用当前浏览的会话、目录或工具授权。
+        let chat = owner.map_or_else(|| self.chat(), |i| &self.history[i]);
+        let session = chat.session.clone().unwrap_or_else(|| self.settings.session(chat.turns.last()));
         if !PROVIDERS.iter().any(|(key, _)| *key == session.provider) {
             return Err("未知 Agent".into());
         }
-        let native = self.chat().native_session();
-        let thread_tools = self.chat().use_tools;
+        let native = chat.native_session();
+        let thread_tools = chat.use_tools;
         let native = if let Some(native) = native {
             if native.provider != session.provider {
                 return Err(format!("该会话已绑定原生 {} 会话，不能切换到 {} 继续", native.provider, session.provider));
@@ -514,17 +567,17 @@ impl Assistant {
             None
         };
         // 启动失败保留原输入；成功后才建立会话，且同一时刻只有一轮在运行。
-        let prompt = if native.is_some() { input.clone() } else { self.prompt(&input, before) };
+        let prompt = if native.is_some() { input.clone() } else { self.prompt_for(owner, &input, before) };
         let files = pictures::files(db, &images, &prompt)?;
         let paths: Vec<_> = files.iter().map(|file| file.path().to_owned()).collect();
-        let tools = session.provider != "codex" && !self.reviewing && !session.cwd.trim().is_empty() && thread_tools;
+        let tools = session.provider != "codex" && (owner.is_some() || !self.reviewing) && !session.cwd.trim().is_empty() && thread_tools;
         // 在同一事务里暂存附件和待回答消息，写库失败时不向 SDK 发送请求。
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         pictures::persist(&tx, &mut images)?;
         let mut turn = Turn::pending(input.clone(), &session);
         turn.images = images;
-        let new = self.active.is_none();
-        let i = self.active.unwrap_or(self.history.len());
+        let new = owner.is_none();
+        let i = owner.unwrap_or(self.history.len());
         if new {
             self.history.push(Chat {
                 title: input.trim().chars().take(32).collect(),
@@ -561,17 +614,12 @@ impl Assistant {
                 return Err(e);
             }
         };
-        let chat = self.chat_mut();
-        chat.draft.clear();
-        chat.pictures.items.clear();
-        if new { chat.session = None; chat.use_tools = false; }
-        self.select_chat(Some(i), false);
         self.run = Some(Flight {
             run,
             owner: i,
             started: Instant::now(),
             stopping: false,
-            phase: "处理中",
+            phase: "等待模型响应".into(),
             approval: None,
             _images: files,
         });
@@ -590,23 +638,34 @@ impl Assistant {
             };
             if let Ok(e) = &event {
                 // 只按本次事件切换，工具前已收到的正文不代表当前仍在输出。
-                flight.phase = match e.kind.as_str() {
+                match e.kind.as_str() {
                     "approval" => {
                         flight.approval = Some(e.text.clone());
                         break;
                     }
-                    "retry" => "正在重试",
-                    "thinking" if e.text == "开始思考" => "思考中",
-                    "tool" if e.text.ends_with("执行中") => "调用工具中",
-                    "tool" | "thinking" | "diff" => "处理中",
-                    "delta" => "正在生成",
-                    _ => flight.phase,
-                };
+                    "retry" | "tool" => flight.phase.clone_from(&e.text),
+                    "step" if e.text == "正在压缩上下文" => flight.phase.clone_from(&e.text),
+                    "step" if e.text == "已开始本轮请求" || e.text.starts_with("上下文压缩") => {
+                        "等待模型响应".clone_into(&mut flight.phase);
+                    }
+                    "thinking" if e.text == "开始思考" => "思考中".clone_into(&mut flight.phase),
+                    "thinking" if e.text == "思考结束" => "思考结束，等待输出".clone_into(&mut flight.phase),
+                    "delta" if flight.phase != "正在生成" => "正在生成".clone_into(&mut flight.phase),
+                    _ => {}
+                }
             }
             if turn.consume(event) {
                 turn.finish(flight.started.elapsed(), flight.stopping);
+                let owner = flight.owner;
+                let success = turn.successful();
                 self.run = None;
-                self.save(db);
+                let saved = self.save(db);
+                let chat = &mut self.history[owner];
+                if !chat.queue.is_empty() {
+                    chat.queue_paused |= !success || !saved;
+                    if !chat.queue_paused { self.send_queued(db, owner); }
+                }
+                ui.request_repaint();
                 return;
             }
         }
@@ -1505,7 +1564,9 @@ mod tests {
         );
         assert_eq!(h.click_nth("复制代码块", 1).as_deref(), Some("print(2)\n"));
         h.click_nth("收起代码", 1);
-        assert!(h.all_text().contains("let x = 1;") && !h.all_text().contains("print(2)"));
+        // 短块收起后仍显示顶栏行数与折叠状态，正文代码内容不再铺开。
+        assert!(h.all_text().contains("1 行") && !h.all_text().contains("print(2)"));
+        assert!(!h.all_text().contains("再显示 0 行"));
         assert_eq!(h.click_nth("复制 Agent 回答", 0).as_deref(), Some(raw));
         assert_eq!(
             h.click_nth("复制用户问题", 0).as_deref(),
@@ -1544,6 +1605,69 @@ mod tests {
         h.click("全部展开");
         assert!(h.all_text().contains("完整第二答") && h.all_text().contains("print(2)"));
         h.assert_fits(480.0);
+    }
+
+    #[test]
+    fn queue_hover_and_recall_keep_the_other_message_and_draft() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        let chat = h.app.assistant.chat_mut();
+        for text in ["第一条", "第二条\n补充"] {
+            chat.queue.push_back(QueuedMessage { text: text.into(), images: vec![] });
+        }
+        chat.queue_paused = true;
+        h.frame();
+        h.frame();
+        let count = h.nodes().into_iter().find(|n| n.label() == Some("2 条排队")).unwrap().bounds().unwrap();
+        assert!(!h.all_text().contains("第二条"));
+        h.ctx.input.pointer = Some((count.x0 as f32 + 2., count.y0 as f32 + 2.));
+        h.frame();
+        h.frame();
+        assert!(h.all_text().contains("第二条"));
+        h.ctx.input.pointer = Some((5., 5.));
+        h.frame();
+        std::thread::sleep(Duration::from_millis(170));
+        h.frame();
+        h.frame();
+        assert!(!h.all_text().contains("第二条"));
+        h.click("2 条排队");
+        h.click("编辑排队消息 2");
+        let chat = h.app.assistant.chat();
+        assert_eq!(chat.draft, "第二条\n补充");
+        assert_eq!(chat.queue.len(), 1);
+        assert_eq!(chat.queue[0].text, "第一条");
+        assert!(chat.queue_paused);
+        h.app.assistant.chat_mut().draft.clear();
+        h.frame();
+        h.click("编辑排队消息 1");
+        assert_eq!(h.app.assistant.chat().draft, "第一条");
+        assert!(!h.app.assistant.chat().queue_paused);
+    }
+
+    #[test]
+    fn long_queue_keeps_the_last_message_accessible() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        for i in 1..=9 {
+            h.app.assistant.chat_mut().queue.push_back(QueuedMessage {
+                text: format!("第 {i} 条"), images: vec![],
+            });
+        }
+        h.frame();
+        h.frame();
+        h.click("9 条排队");
+        let center = |h: &Harness, label: &str| {
+            let r = h.nodes().into_iter().find(|n| n.label() == Some(label)).unwrap().bounds().unwrap();
+            ((r.x0 + r.x1) as f32 / 2., (r.y0 + r.y1) as f32 / 2.)
+        };
+        let first = center(&h, "编辑排队消息 1");
+        let last = center(&h, "编辑排队消息 9");
+        h.ctx.input.pointer = Some((first.0, first.1 - 80.));
+        h.ctx.input.scroll = -240.;
+        h.frame();
+        h.frame();
+        let scrolled = center(&h, "编辑排队消息 9");
+        assert!(scrolled.1 > last.1 && scrolled.1 < first.1, "{last:?} → {scrolled:?}");
+        h.click("编辑排队消息 9");
+        assert_eq!(h.app.assistant.chat().draft, "第 9 条");
     }
 
     #[test]
@@ -1617,6 +1741,56 @@ mod tests {
                 .all(|&pos| pos > collapsed && pos <= expanded + 1.)
         );
         assert!(h.all_text().contains("答案"));
+    }
+
+    #[test]
+    fn turn_fold_scope_records_and_narrow_code_stay_legible() {
+        let mut t = turn("请检查鉴权中间件的缓存键拼接问题", "结论：已修复。", "");
+        t.steps = vec!["已开始本轮请求".into(), "读取了 src/auth.rs".into()];
+        t.tools = vec!["Read · 已完成".into()];
+        let long_line = format!("const token = \"{}\";", "x".repeat(180));
+        t.answer = format!("分析代码\n```ts\n{long_line}\nconst done = true;\n```\n");
+        let mut t2 = turn("第二轮原问题锚点", "第二轮回答", "");
+        t2.steps = vec!["第二轮步骤".into()];
+        let mut h = Harness::conversation(vec![t, t2]);
+
+        // 第 N 轮行直接带可辨的问题摘要与折叠范围，不需要先展开才能看到原问题。
+        let text = h.all_text();
+        assert!(text.contains("请检查鉴权中间件的缓存键拼接问题"), "轮标题缺少问题摘要：{text}");
+        assert!(!text.contains("正文\n运行记录"));
+
+        // 展开记录分组：展开体不重复打印「运行记录」标题；底部有收起入口。
+        h.click("展开 Agent 执行步骤");
+        let opened = h.all_text();
+        assert!(opened.contains("读取了 src/auth.rs"));
+        assert!(!opened.contains("\n运行记录\n"), "展开体重复显示组名：{opened}");
+        assert!(opened.contains("收起运行记录"));
+
+        // 窄窗长行不撑破，代码块标明语言、行数与复制/折叠入口。
+        assert!(opened.contains("TypeScript"));
+        assert!(text.contains("2 行"));
+        assert_eq!(h.click_nth("复制代码块", 0).as_deref(), Some(format!("{long_line}\nconst done = true;\n").as_str()));
+        // 480 像素宽的测试窗口中，未换行时允许长行延伸到横向滚动区外。
+        let code_card_overflow = h.nodes().into_iter().any(|n| {
+            n.value().is_some_and(|v| v.contains("const token ="))
+                && n.bounds().is_some_and(|r| r.x1 > 440.0)
+        });
+        h.click("切换代码换行");
+        let bounds = |text: &str| {
+            h.nodes().into_iter().find(|n| n.value() == Some(text)).unwrap().bounds().unwrap()
+        };
+        let wrapped = bounds(&long_line);
+        assert!(wrapped.x1 <= 440., "开启换行后长代码仍超出窄栏：{wrapped:?}");
+        let second = bounds("const done = true;");
+        assert!(second.y0 >= wrapped.y1 && (bounds("2").y0 - second.y0).abs() < 1.);
+        assert!(code_card_overflow, "未换行时长代码应在横向滚动区可滚");
+
+        // 折叠第 1 轮后保留问题摘要可定位，重新展开恢复正文。
+        h.click("收起第 1 轮消息");
+        assert!(h.all_text().contains("请检查鉴权中间件的缓存键拼接问题"));
+        assert!(h.all_text().contains("第二轮原问题锚点"));
+        h.click("展开第 1 轮消息");
+        assert!(h.all_text().contains("分析代码"));
     }
 
     #[test]
@@ -1807,6 +1981,19 @@ mod tests {
             let bounds = |label| h.nodes().iter().find(|n| n.label() == Some(label)).unwrap().bounds().unwrap();
             assert_eq!(bounds("发送").y0, bounds("添加图片").y0);
             assert!(bounds("会话选项").y0 >= bounds("发送").y1);
+            // 正文里也可能出现相同的计数文案，必须精确命中发送按钮下方带非零边界的底栏节点。
+            let send_bottom = bounds("发送").y1;
+            for value in ["MCP 2", "70%", "30%"] {
+                let footer_hit = h.nodes().into_iter().any(|node| {
+                    (node.label() == Some(value) || node.value() == Some(value))
+                        && node.bounds().is_some_and(|rect| {
+                            rect.y0 >= send_bottom
+                                && rect.x1 - rect.x0 > 0.
+                                && rect.y1 - rect.y0 > 0.
+                        })
+                });
+                assert!(footer_hit, "{name} 的发送按钮下方底栏缺少 {value}");
+            }
             assert!(h.all_text().contains("2 个文件有改动"));
             assert!(h.all_text().contains("+3") && h.all_text().contains("−3"));
         }

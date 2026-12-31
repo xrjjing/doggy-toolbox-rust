@@ -1,6 +1,6 @@
 //! 输入面板只改当前会话；未发送的新对话和复核草稿都不入库。
 use super::{Assistant, NativeSession, PROVIDERS, Session, Settings, agent_icon, pictures::Source, runtime};
-use cpui::{Align, Color, FileDialog, Gradient, IconName as Icon, Key, Shortcut, Side, Ui};
+use cpui::{Align, Color, FileDialog, Gradient, IconName as Icon, Key, Shortcut, Side, Theme, Ui};
 use std::{sync::mpsc::{Receiver, TryRecvError}, time::Duration};
 use rusqlite::Connection;
 
@@ -202,13 +202,17 @@ fn compact(value: &str, limit: usize) -> String {
     label
 }
 
-// 流光只画在输入区外圈，编辑器及其焦点始终使用同一棵控件树。
-fn input_frame(ui: &mut Ui<'_>, running: bool, body: impl FnOnce(&mut Ui<'_>)) {
+fn input_surface(t: Theme) -> Color {
+    t.surface.mix(t.foreground, if t.is_dark() { 0.055 } else { 0.015 })
+}
+
+// 流光只画在输入区外圈，编辑器及其焦点始终使用同一棵控件树；等授权、停止中与减少动效时保持静态。
+fn input_frame(ui: &mut Ui<'_>, flowing: bool, body: impl FnOnce(&mut Ui<'_>)) {
     let t = ui.theme();
     let now = ui.elapsed();
     let typing = now < ui.local("typing-until", || Duration::ZERO);
-    let frame = ui.column().w_fill().rounded(18).p(1);
-    let frame = if t.motion > 0. && (running || typing) {
+    let frame = ui.column().w_fill().rounded(17).p(1);
+    let frame = if t.motion > 0. && (flowing || typing) {
         let phase = now.as_secs_f32() * 1.6;
         let colors = [0x627dff, 0xb16af4, 0xf36199, 0xffac53, 0x48c58d, 0x31c6e7];
         let hue = |offset: usize| {
@@ -220,10 +224,17 @@ fn input_frame(ui: &mut Ui<'_>, running: bool, body: impl FnOnce(&mut Ui<'_>)) {
         frame.bg(t.border).focus_within(|s| s.bg(t.accent))
     };
     frame.children(|ui| {
-        let paper = if t.is_dark() { t.surface.mix(t.foreground, 0.045) } else { t.surface };
-        ui.column().w_fill().px(12).pt(14).pb(9).gap(9).bg(paper).rounded(17).children(body);
+        ui.column()
+            .w_fill()
+            .px(12).pt(13).pb(10).gap(8)
+            .bg(input_surface(t))
+            .rounded(16)
+            .children(body);
     });
-    if typing && !running && t.motion > 0. { ui.request_repaint_after(Duration::from_millis(50)); }
+    // 生成态动画由会话 tick 驱动重绘，这里只补输入后的短暂高亮，不另加运行时轮询。
+    if typing && !flowing && t.motion > 0. {
+        ui.request_repaint_after(Duration::from_millis(50));
+    }
 }
 
 fn progress(ui: &mut Ui<'_>, flight: &super::Flight) {
@@ -241,7 +252,7 @@ fn progress(ui: &mut Ui<'_>, flight: &super::Flight) {
         }
     });
     let time = if seconds >= 60 { format!("{} 分 {:02} 秒", seconds / 60, seconds % 60) } else { format!("{seconds} 秒") };
-    ui.text(format!("{time} · {}", flight.status())).text_sm().font_semibold();
+    ui.text(time).text_sm().font_semibold().tooltip(flight.status());
 }
 
 impl super::Metrics {
@@ -294,6 +305,91 @@ impl Assistant {
         self.focus_input = true;
     }
 
+    pub(super) fn queued_messages(&mut self, ui: &mut Ui<'_>, db: &Connection) {
+        let Some(owner) = self.active else { return };
+        let chat = &self.history[owner];
+        let count = chat.queue.len();
+        if count == 0 { return; }
+        let t = ui.theme();
+        let (expanded, last_hover) = ui.local("queue-open", || (false, None::<Duration>));
+        let open = count > 1 && expanded;
+        let depth = if open { 0 } else { (count - 1).min(2) as i32 };
+        let can_edit = chat.draft.is_empty() && chat.pictures.empty();
+        let (mut edit, mut discard, mut resume, mut toggle) = (None, None, false, false);
+        let visible = if open { count } else { 1 };
+        let actions = open || count == 1;
+        // 限制展开区的高度，不截断队列。队首始终从输入框上沿开始显示。
+        let cards = if open {
+            let height = (ui.window_size().1 * 0.35).clamp(78., 318.);
+            ui.scroll().stick_to_end().max_h(height).gap(4).pt(2)
+        } else {
+            ui.stack().h(38 + depth * 11)
+        };
+        let (_, area) = cards.w_fill().px(14).children_with_response(|ui| {
+            for layer in (1..=depth).rev() {
+                let inset = 14 + layer * 9;
+                ui.row().absolute().left(inset).right(inset).bottom(layer * 11)
+                    .h(36).rounded(14).bg(t.muted.mix(t.surface, 0.18)).bordered().shadow_sm().children(|_| {});
+            }
+            // 从后往前绘制，最先发送的消息在最上层并贴近输入框。
+            for index in (0..visible).rev() {
+                let message = &chat.queue[index];
+                let n = index + 1;
+                let card = if open { ui.row().w_fill() } else { ui.row().absolute().left(14).right(14).bottom(0) };
+                let card = card.h(36).px(10).gap(8).items_center().rounded(14)
+                    .bg(t.surface.mix(t.muted, 0.55))
+                    .bordered().shadow_sm();
+                card.children(|ui| {
+                    ui.row().rounded_full().px(6).bg(t.surface).bordered().children(|ui| {
+                        ui.text(n.to_string()).text_sm().muted();
+                    });
+                    ui.text(message.text.trim().lines().next().unwrap_or("图片"))
+                        .w_fill().text_sm().truncate().tooltip(&message.text);
+                    if !message.images.is_empty() { ui.text(format!("{} 个附件", message.images.len())).text_sm().muted(); }
+                    if index == 0 && chat.queue_paused {
+                        ui.text("已暂停").text_sm().muted();
+                        resume = ui.button("继续").small().ghost().disabled(self.busy()).clicked();
+                    }
+                    if index == 0 && count > 1 && ui.button(format!("{count} 条排队"))
+                        .icon_end(if open { Icon::ChevronDown } else { Icon::ChevronUp }).small().ghost().clicked() {
+                        toggle = true;
+                    }
+                    if actions && ui.button(format!("编辑排队消息 {n}")).icon(Icon::Undo).small().ghost().icon_only()
+                        .disabled(!can_edit).tooltip(if can_edit { "撤回到输入框重新编辑" } else { "请先处理当前草稿" }).clicked() { edit = Some(index); }
+                    if actions && ui.button(format!("移出排队消息 {n}")).icon(Icon::Close).small().ghost().icon_only()
+                        .tooltip("移出队列").clicked() { discard = Some(index); }
+                });
+            }
+        });
+        // 整组命中区含按钮和卡片间隙，移出后延迟收起，避免移到操作按钮时闪回叠卡。
+        let inside = ui.input().pointer.is_some_and(|(x, y)| area.rect().contains(x, y));
+        let now = ui.elapsed();
+        let mut next = (open, last_hover);
+        if count == 1 {
+            next = (false, None);
+        } else if toggle {
+            next = (!open, inside.then_some(now));
+        } else if inside {
+            next = (open || last_hover.is_none(), Some(now));
+        } else if let Some(last) = last_hover {
+            let wait = (last + Duration::from_millis(160)).saturating_sub(now);
+            if wait.is_zero() { next = (false, None); } else { ui.request_repaint_after(wait); }
+        }
+        ui.local_mut("queue-open", || (false, None::<Duration>), |state| *state = next);
+        if next.0 != open { ui.request_repaint(); }
+        if let Some(i) = edit.or(discard) {
+            let chat = &mut self.history[owner];
+            if let Some(item) = chat.queue.remove(i) && edit.is_some() {
+                chat.draft = item.text;
+                chat.pictures.items = item.images;
+                self.focus_input = true;
+            }
+            if chat.queue.is_empty() { chat.queue_paused = false; }
+        } else if resume {
+            self.send_queued(db, owner);
+        }
+    }
+
     pub(super) fn composer(&mut self, ui: &mut Ui<'_>, db: &Connection) {
         // 控件标识独立，切换会话不会复用另一份输入的选区或撤销记录。
         let key = (self.workspace.generation, self.active, self.reviewing);
@@ -321,7 +417,7 @@ impl Assistant {
                     match flight.run.approve(allow) {
                         Ok(()) => {
                             flight.approval = None;
-                            flight.phase = "处理中";
+                            flight.phase = if allow { "已批准，等待执行" } else { "已拒绝，等待模型响应" }.into();
                         }
                         Err(e) => self.notice = e,
                     }
@@ -335,14 +431,25 @@ impl Assistant {
             let mut session = self.session();
             let native = self.chat().native_session();
             let mut changed = false;
-            let shortcut = Shortcut::command(Key::Enter);
+            let hint = if running { "Enter 排队 · Shift+Enter 换行" } else { "Enter 发送 · Shift+Enter 换行" };
             let mut send = false;
-            ui.column().w_fill().gap(0).rounded(18).bg(base).bordered().children(|ui| {
+            ui.column().w_fill().gap(0).rounded(17).bg(base).bordered().children(|ui| {
                 input_frame(ui, flowing, |ui| {
                     let mut notice = std::mem::take(&mut self.notice);
                     let (chat, thumbs) = self.current_and_thumbs();
                     chat.pictures.tray(ui, thumbs, db, &mut notice);
                     self.notice = notice;
+                    // 多行框会先消费回车。用上帧的控件标识同时确认当前焦点，避免截获搜索框和输入法选词。
+                    let previous: Option<cpui::Response> = ui.local("chat-editor", || None);
+                    let input = ui.input();
+                    // 悬停提示也会占用 Esc，编辑器仍持有焦点时允许一次按键停止当前轮。
+                    let escape = ui.key_pressed(Key::Escape)
+                        || previous.is_some_and(|editor| ui.key_pressed_on(&editor, Key::Escape));
+                    let submit = input.preedit.is_empty() && !input.shift
+                        && !input.shortcuts.contains(&Shortcut::new(Key::Enter).shift())
+                        && previous.is_some_and(|editor| ui.key_pressed_on(&editor, Key::Enter))
+                        && ui.take_key(Key::Enter);
+                    let stop = running && escape && ui.input().preedit.is_empty() && ui.take_key(Key::Escape);
                     let editor = ui
                         .textarea(self.draft_mut())
                         .w_fill()
@@ -351,6 +458,7 @@ impl Assistant {
                         .max_rows(6)
                         .placeholder("输入问题，或从工具台带入复核草稿")
                         .response();
+                    ui.local_mut("chat-editor", || None, |last| *last = Some(editor));
                     edited = editor.changed() && ui.theme().motion > 0. && !running;
                     if editor.pasted() && let Some(image) = ui.clipboard_image() {
                         self.add_images(vec![Source::Paste(image.into_png())]);
@@ -358,7 +466,7 @@ impl Assistant {
                     if std::mem::take(&mut self.focus_input) {
                         ui.focus(&editor);
                     }
-                    ui.row().w_fill().items_center().gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().gap(2).children(|ui| {
                         if ui.button("添加图片").icon(Icon::Plus).icon_only().ghost()
                             .tooltip("添加图片，也可以粘贴或拖入").clicked() {
                             ui.show_file_dialog(image_key, FileDialog::open_files().title("添加图片").filter("图片", &["png", "jpg", "jpeg", "webp"]));
@@ -375,23 +483,29 @@ impl Assistant {
                         if !running {
                             changed |= self.picker.show(ui, &mut session, &self.settings, native.as_ref(), key);
                         }
-                        if let Some(flight) = &mut self.run {
-                            if running { progress(ui, flight); }
-                            if ui.with_theme(t.with_radius(20), |ui| ui.button("停止生成").icon(Icon::Stop)
-                                .primary().icon_only().tooltip("停止生成").disabled(flight.stopping).clicked()) {
-                                flight.stopping = true;
-                                flight.run.cancel();
-                            }
-                        } else if self.allowed("chat") {
+                        if let Some(flight) = &mut self.run
+                            && (ui.with_theme(t.with_radius(20), |ui| ui.button("停止生成").icon(Icon::Stop)
+                                .primary().icon_only().tooltip(if running { "停止生成 · Esc" } else { "停止生成" }).disabled(flight.stopping).clicked()) || stop)
+                        {
+                            flight.stopping = true;
+                            flight.run.cancel();
+                        }
+                        if (running || self.run.is_none()) && self.allowed("chat") {
                             let chat = self.chat_mut();
                             let empty = chat.pictures.busy() || (chat.draft.trim().is_empty() && chat.pictures.empty());
-                            let clicked = ui.with_theme(t.with_radius(20).with_accent(t.foreground), |ui| ui.button("发送").icon(Icon::ArrowUp)
-                                .icon_only().primary().tooltip(format!("{shortcut} 发送 · Enter 换行")).disabled(empty).clicked());
-                            send = !empty && (clicked || (editor.focused() && ui.shortcut_pressed(shortcut)));
+                            let label = if running { "加入队列" } else { "发送" };
+                            let clicked = if running {
+                                ui.with_theme(t.with_radius(20), |ui| ui.button(label).icon(Icon::ArrowUp)
+                                    .icon_only().outline().tooltip(hint).disabled(empty).clicked())
+                            } else {
+                                ui.with_theme(t.with_radius(20).with_accent(t.foreground), |ui| ui.button(label).icon(Icon::ArrowUp)
+                                    .icon_only().primary().tooltip(hint).disabled(empty).clicked())
+                            };
+                            send = !empty && (clicked || submit);
                         }
                     });
                 });
-                ui.column().w_fill().px(9).py(5).gap(6).children(|ui| {
+                ui.column().w_fill().px(8).py(6).gap(6).children(|ui| {
                     ui.row().w_fill().items_center().gap(6).children(|ui| {
                         let narrow = ui.available_width() < 520.;
                         let title = super::workspace::project_display_name(&session.cwd);
@@ -406,7 +520,9 @@ impl Assistant {
                             ui.icon(Icon::Wrench).size(14).text_color(t.accent).tooltip("文件工具与 MCP 已启用，逐次确认");
                         }
                         ui.spacer();
-                        if let Some(flight) = &self.run && !running {
+                        if running {
+                            if let Some(flight) = &self.run { progress(ui, flight); }
+                        } else if let Some(flight) = &self.run {
                             let owner = flight.owner;
                             if ui.button("返回生成中的对话").small().ghost().clicked() { self.select_chat(Some(owner), false); }
                         } else if !self.allowed("chat") {
@@ -414,7 +530,7 @@ impl Assistant {
                         } else if let Some(metrics) = self.chat_mut().turns.last().and_then(|turn| turn.metrics.as_ref()) {
                             metrics.status(ui);
                         } else {
-                            ui.text(format!("{shortcut} 发送 · Enter 换行")).text_sm().muted();
+                            ui.text(hint).text_sm().muted();
                         }
                     });
                     if self.workspace.options && !running {

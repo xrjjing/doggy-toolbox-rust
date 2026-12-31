@@ -13,6 +13,10 @@ pub(super) struct View {
     code_folds: HashMap<(usize, bool, usize), bool>,
     // 只记手动切换过的分组，未操作的轮次跟随当前显示偏好。
     details: HashMap<(usize, &'static str), bool>,
+    // 代码块软换行开关，键与 code_folds 一致。
+    code_wraps: HashSet<(usize, bool, usize)>,
+    // 最近一次点击复制的代码块，短暂显示「已复制」对勾反馈。
+    copied_code: Option<(usize, bool, usize)>,
     // 代码块展开/收起后内容高度变化，冻结滚动位置两帧避免粘底自动跳走。
     scroll_hold: u8,
     /// 父模块在发送新请求前 take，避免消息区自行改变历史。
@@ -36,12 +40,12 @@ impl View {
         &mut self,
         ui: &mut Ui<'_>,
         turns: &[Turn],
-        running: bool,
         draft: &mut String,
         pictures: &mut pictures::Pictures,
         thumbs: &mut pictures::Thumbs,
         db: &rusqlite::Connection,
         defaults: super::Expand,
+        activity: Option<&str>,
     ) -> bool {
         if turns.is_empty() {
             empty_hint(ui, "该对话还没有消息", "可以直接在下方输入问题继续。");
@@ -89,25 +93,26 @@ impl View {
             .gap(22)
             .children_with_response(|ui| {
                 for (i, turn) in turns.iter().enumerate() {
-                    let live = running && i + 1 == turns.len();
+                    let live = activity.is_some() && i + 1 == turns.len();
                     ui.key(i, |ui| {
                         ui.column().w_fill().gap(0).children(|ui| {
                             ui.row()
                                 .w_fill()
                                 .flex_wrap()
-                                .gap(6)
+                                .gap(4)
                                 .items_center()
                                 .children(|ui| {
                                     let closed = self.collapsed.contains(&i);
                                     let action = if closed { "展开" } else { "收起" };
-                                    if ui
+                                    let scope = fold_scope(turn, live);
+                                    let clicked = ui
                                         .button(format!("第 {} 轮", i + 1))
                                         .icon(if closed { Icon::ChevronRight } else { Icon::ChevronDown })
                                         .small()
                                         .ghost()
                                         .aria_label(format!("{action}第 {} 轮消息", i + 1))
-                                        .clicked()
-                                    {
+                                        .clicked();
+                                    if clicked {
                                         if closed {
                                             self.collapsed.remove(&i);
                                         } else {
@@ -122,7 +127,18 @@ impl View {
                                         })
                                         .warning();
                                     }
-                                    ui.spacer();
+                                    if closed {
+                                        // 折叠后仍需靠问题摘要定位；展开时问题就在下方气泡里，不重复占行。
+                                        ui.text(scope.summary)
+                                            .text_sm()
+                                            .muted()
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&turn.question);
+                                    } else {
+                                        ui.spacer();
+                                    }
+                                    ui.text(&scope.detail).text_sm().muted().tooltip(&scope.detail);
                                     if !turn.question.is_empty()
                                         && ui
                                             .button("复制问题")
@@ -147,32 +163,20 @@ impl View {
                                     }
                                 });
                             let closed = self.collapsed.contains(&i);
-                            disclosure(ui, "summary", closed, |ui| {
-                                let source = if turn.question.trim().is_empty() {
-                                    &turn.answer
-                                } else {
-                                    &turn.question
-                                };
-                                let mut chars = source.trim().chars();
-                                let mut summary: String = chars.by_ref().take(48).collect();
-                                if chars.next().is_some() {
-                                    summary.push('…');
-                                }
-                                ui.text(summary.replace(['\r', '\n'], " "))
-                                    .w_fill()
-                                    .font_semibold();
-                            });
                             disclosure(ui, "turn", !closed, |ui| {
                                 if !turn.question.is_empty() {
                                     ui.row().w_fill().justify_end().children(|ui| {
                                         let t = ui.theme();
                                         let limit = ui.available_width() * 0.82;
+                                        // 主题强调色只掺入一定比例，保持正文对比，又在浅色壁纸上能分辨气泡轮廓。
+                                        let bubble = t.accent.mix(t.surface, if t.is_dark() { 0.72 } else { 0.82 });
                                         ui.column()
                                             .max_w(limit)
                                             .px(14).py(10)
                                             .gap(5)
-                                            .rounded(15)
-                                            .bg(t.surface.mix(t.accent, if t.is_dark() { 0.18 } else { 0.10 }))
+                                            .rounded(14)
+                                            .bg(bubble)
+                                            .border(1, t.accent.alpha(if t.is_dark() { 0.34 } else { 0.24 }))
                                             .children(|ui| {
                                                 if !turn.images.is_empty() {
                                                     ui.row().flex_wrap().items_center().gap(6).children(|ui| {
@@ -270,6 +274,14 @@ impl View {
                                     });
                                 });
                             });
+                            // 跟随本轮末尾，长回答和整轮折叠都不遮住当前动作。
+                            if live && let Some(text) = activity {
+                                let t = ui.theme();
+                                ui.row().w_fill().gap(7).items_center().py(2).children(|ui| {
+                                    ui.icon(Icon::Sparkle).size(14).text_color(t.accent);
+                                    ui.text(text).text_sm().muted().w_fill().truncate().tooltip(text);
+                                });
+                            }
                         });
                     });
                 }
@@ -288,36 +300,71 @@ impl View {
     fn records(&mut self, ui: &mut Ui<'_>, i: usize, turn: &Turn, live: bool, defaults: super::Expand) {
         let groups = turn.groups(defaults);
         if groups.iter().all(|(_, entries, _)| entries.is_empty()) { return; }
-        ui.row().w_fill().flex_wrap().gap(3).items_center().children(|ui| {
-            for (name, entries, default) in groups {
-                let Some(last) = entries.last() else { continue };
-                let open = self.details.get(&(i, name)).copied().unwrap_or(default);
-                let action = if open { "收起" } else { "展开" };
-                let (label, aria) = if name == "运行记录" {
-                    let label = if live { last.clone() } else { format!("运行记录 · {} 步", entries.len()) };
-                    (label, format!("{action} Agent 执行步骤"))
-                } else {
-                    (format!("{name} · {}", entries.len()), format!("{action}{name}"))
-                };
-                if ui.button(label).small().ghost().aria_label(aria)
-                    .icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).clicked()
-                {
-                    self.details.insert((i, name), !open);
+        let t = ui.theme();
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.row().w_fill().flex_wrap().gap(4).items_center().children(|ui| {
+                for (name, entries, default) in groups {
+                    if entries.is_empty() { continue; }
+                    let Some(last) = entries.last() else { continue };
+                    let open = self.details.get(&(i, name)).copied().unwrap_or(default);
+                    let action = if open { "收起" } else { "展开" };
+                    // 按钮名称保留原无障碍名（展开运行记录/工具调用/思考阶段/思考摘要）供辅助技术与既有测试命中，
+                    // 可见文本用图标+摘要区分，避免光秃秃的重复小箭头。
+                    let aria = if name == "运行记录" {
+                        format!("{action} Agent 执行步骤")
+                    } else {
+                        format!("{action}{name}")
+                    };
+                    if name == "运行记录" {
+                        // 运行记录标题只显示最近一条步骤；折叠时不把内部摘要/思考细节全文铺进按钮标签。
+                        let summary: String = if live || open { last.chars().take(36).collect() } else { "运行记录".into() };
+                        let suffix = if (live || open) && last.chars().count() > 36 { "…" } else { "" };
+                        let text = if live || open {
+                            format!("{summary}{suffix} · {} 步", entries.len())
+                        } else {
+                            format!("{summary} · {} 步", entries.len())
+                        };
+                        if ui.button(text).icon(Icon::Terminal).icon_end(if open { Icon::ChevronUp } else { Icon::ChevronDown })
+                            .small().ghost().aria_label(aria).clicked()
+                        {
+                            self.details.insert((i, name), !open);
+                        }
+                    } else {
+                        let text = format!("{name} · {} 条", entries.len());
+                        if ui.button(text).small().ghost()
+                            .icon_end(if open { Icon::ChevronUp } else { Icon::ChevronDown })
+                            .aria_label(aria).clicked()
+                        {
+                            self.details.insert((i, name), !open);
+                        }
+                    }
                 }
+            });
+            for (name, entries, default) in groups {
+                if entries.is_empty() { continue; }
+                let open = self.details.get(&(i, name)).copied().unwrap_or(default);
+                disclosure(ui, name, open, |ui| {
+                    // 左侧竖向轨道与圆点提示这一整段属于上方折叠组；不再重复打印组名。
+                    ui.column().w_fill().pl(12).gap(3).children(|ui| {
+                        for text in entries.iter() {
+                            ui.row().w_fill().gap(7).items_start().children(|ui| {
+                                ui.icon(Icon::Circle).size(8).text_color(t.muted_foreground);
+                                ui.text(text).text_sm().muted().w_fill();
+                            });
+                        }
+                    });
+                });
             }
-        });
-        for (name, entries, default) in groups {
-            if entries.is_empty() { continue; }
-            let open = self.details.get(&(i, name)).copied().unwrap_or(default);
-            disclosure(ui, name, open, |ui| {
-                ui.column().w_fill().pl(10).gap(3).children(|ui| {
-                    ui.text(name).text_sm().font_semibold();
-                    for (n, text) in entries.iter().enumerate() {
-                        ui.text(format!("{}  {text}", n + 1)).text_sm().muted().w_fill();
+            // 任一展开组的底部提供收起入口，长记录不必滚回顶部找箭头（对应 Kettu ui-tcc-group__foot）。
+            for (name, entries, default) in groups {
+                if entries.is_empty() || !self.details.get(&(i, name)).copied().unwrap_or(default) { continue; }
+                ui.row().w_fill().pt(2).children(|ui| {
+                    if ui.button(format!("收起{name}")).icon(Icon::ChevronUp).small().ghost().clicked() {
+                        self.details.insert((i, name), false);
                     }
                 });
-            });
-        }
+            }
+        });
     }
 
     fn changes(&mut self, ui: &mut Ui<'_>, i: usize, turn: &Turn) {
@@ -392,46 +439,53 @@ impl View {
                         mapped
                     }
                 };
-                let line_count = block.code.lines().count().max(1);
-                let long = line_count > FOLD_OVER;
-                // 已闭合的长代码默认折到前 7 行；未闭合的流式块不自动折。
+                let (line_count, hidden_lines, preview_code) = code_preview(block.code);
+                let foldable = block.closed && line_count > FOLD_OVER;
+                // 已闭合的长代码默认折到前 7 行；未闭合的流式块不自动折，短块仍可手动收起。
                 let folded = self
                     .code_folds
                     .get(&key)
                     .copied()
-                    .unwrap_or(block.closed && long);
+                    .unwrap_or(foldable);
+                let wrapping = self.code_wraps.contains(&key);
                 let card_bg = markdown::code_background(&t);
-                // CPUI 裁剪没有高度上限的纵向容器时会忽略内容高度，代码和差异都要由正文撑开。
+                let header_bg = card_bg.mix(t.foreground, if t.is_dark() { 0.035 } else { 0.025 });
+                let card_edge = t.border.mix(t.muted_foreground, if t.is_dark() { 0.22 } else { 0.10 });
+                let copied = self.copied_code == Some(key);
+                // 对应 Kettu .block-frame：外层卡片统一圆角、细边与唯一底色，顶栏独立 rounded_t，正文布局保持透明避免重复铺底遮边。
                 ui.column()
                     .w_fill()
                     .gap(0)
-                    .bordered()
-                    .rounded(8)
-                    .p(2)
+                    .border(1, card_edge)
+                    .rounded(10)
                     .bg(card_bg)
                     .children(|ui| {
-                        // 顶栏：左上轻量语言文字，右上低调图标（保留原按钮文案和无障碍名）。
                         ui.row()
                             .w_fill()
-                            .px(10)
-                            .py(6)
+                            .bg(header_bg)
+                            .rounded_t(9)
+                            .px(12)
+                            .py(5)
                             .flex_wrap()
                             .gap(8)
                             .items_center()
                             .children(|ui| {
-                                ui.text(lang_label).text_sm().muted();
-                                ui.text(format!("{line_count} 行"))
-                                    .text_sm()
-                                    .muted();
+                                ui.icon(Icon::Code).size(14).text_color(t.muted_foreground);
+                                ui.text(lang_label).mono().text_sm().muted();
+                                ui.text(format!("{line_count} 行")).text_sm().muted();
+                                if !block.closed {
+                                    ui.text("接收中").text_sm().muted();
+                                } else if foldable && folded {
+                                    ui.text(format!("已折叠 · 预览前 {FOLDED_LINES} 行"))
+                                        .text_sm()
+                                        .text_color(t.accent)
+                                        .tooltip("代码已折叠为预览，点击右侧箭头或底部按钮展开全文");
+                                }
                                 ui.spacer();
                                 let fold_label = if folded { "展开代码" } else { "收起代码" };
                                 if ui
                                     .button(fold_label)
-                                    .icon(if folded {
-                                        Icon::ChevronRight
-                                    } else {
-                                        Icon::ChevronDown
-                                    })
+                                    .icon(if folded { Icon::ChevronDown } else { Icon::ChevronUp })
                                     .icon_only()
                                     .tooltip(fold_label)
                                     .small()
@@ -441,51 +495,71 @@ impl View {
                                     self.code_folds.insert(key, !folded);
                                     self.scroll_hold = 2;
                                 }
+                                let wrap_tip = if wrapping { "关闭自动换行" } else { "自动换行" };
                                 if ui
-                                    .button("复制代码")
-                                    .icon(Icon::Copy)
+                                    .button("切换代码换行")
+                                    .icon(if wrapping { Icon::AlignLeft } else { Icon::ReturnKey })
                                     .icon_only()
-                                    .tooltip("复制代码")
+                                    .tooltip(wrap_tip)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    if wrapping {
+                                        self.code_wraps.remove(&key);
+                                    } else {
+                                        self.code_wraps.insert(key);
+                                    }
+                                }
+                                if ui
+                                    .button(if copied { "已复制" } else { "复制代码" })
+                                    .icon(if copied { Icon::Check } else { Icon::Copy })
+                                    .icon_only()
+                                    .tooltip(if copied { "已复制代码" } else { "复制代码" })
                                     .small()
                                     .ghost()
                                     .aria_label("复制代码块")
                                     .clicked()
                                 {
                                     ui.copy_text(block.code);
+                                    self.copied_code = Some(key);
                                 }
                             });
-                        if long {
-                            let (shown, hidden) = if folded {
-                                let cut = block
-                                    .code
-                                    .match_indices('\n')
-                                    .nth(FOLDED_LINES - 1)
-                                    .map_or(block.code.len(), |(at, _)| at + 1);
-                                (&block.code[..cut], line_count - FOLDED_LINES)
-                            } else {
-                                (block.code, 0)
-                            };
-                            markdown::code_block(ui, block.language, shown);
-                            if folded || block.closed {
-                                let label = if folded {
-                                    format!("再显示 {hidden} 行")
-                                } else {
-                                    "收起".into()
-                                };
-                                ui.row().w_fill().justify_center().py(7).children(|ui| {
-                                    let clicked = ui.with_theme(t.with_radius(20), |ui| {
-                                        ui.button(label).small().outline().clicked()
+                        if folded && foldable {
+                            markdown::code_block_mode(ui, block.language, preview_code, wrapping);
+                            // Kettu .block-frame-fold[data-folded]：透明到卡片底色的渐变提示下方还有隐藏行。
+                            ui.column()
+                                .w_fill()
+                                .h(22)
+                                .mt(-22)
+                                .bg_gradient(cpui::Gradient::linear(
+                                    180.0,
+                                    card_bg.alpha(0.0),
+                                    card_bg,
+                                ))
+                                .children(|_| {});
+                            ui.row().w_fill().justify_center().pb(8).pt(1).children(|ui| {
+                                let clicked = ui.with_theme(t.with_radius(999), |ui| {
+                                    ui.button(format!("再显示 {hidden_lines} 行")).small().outline().clicked()
+                                });
+                                if clicked {
+                                    self.code_folds.insert(key, false);
+                                    self.scroll_hold = 2;
+                                }
+                            });
+                        } else if !folded {
+                            markdown::code_block_mode(ui, block.language, block.code, wrapping);
+                            if foldable {
+                                ui.row().w_fill().justify_center().py(6).children(|ui| {
+                                    let clicked = ui.with_theme(t.with_radius(999), |ui| {
+                                        ui.button("收起").small().outline().clicked()
                                     });
                                     if clicked {
-                                        self.code_folds.insert(key, !folded);
+                                        self.code_folds.insert(key, true);
                                         self.scroll_hold = 2;
                                     }
                                 });
                             }
-                        } else {
-                            disclosure(ui, "code", !folded, |ui| {
-                                markdown::code_block(ui, block.language, block.code);
-                            });
                         }
                     });
             });
@@ -577,12 +651,65 @@ fn disclosure(ui: &mut Ui<'_>, key: &'static str, open: bool, body: impl FnOnce(
 const FOLD_OVER: usize = 20;
 const FOLDED_LINES: usize = 7;
 
+struct FoldScope {
+    summary: String,
+    detail: String,
+}
+
+/// 把多行问题压成一行，折叠后仍能用问题摘要定位。
+fn fold_scope(turn: &Turn, live: bool) -> FoldScope {
+    let source = if turn.question.trim().is_empty() {
+        turn.answer.as_str()
+    } else {
+        turn.question.as_str()
+    };
+    let mut chars = source.trim().chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c });
+    let mut summary: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    if summary.is_empty() {
+        summary.push_str("（空消息）");
+    }
+    let mut parts = Vec::new();
+    if turn.elapsed_ms > 0 {
+        parts.push(format!("{:.1}s", turn.elapsed_ms as f64 / 1000.));
+    }
+    let steps = turn.steps.len() + turn.thinking.len() + turn.summaries.len() + turn.tools.len();
+    if steps > 0 {
+        parts.push(format!("{steps} 条记录"));
+    }
+    if !turn.answer.trim().is_empty() {
+        parts.push(format!("回答 {} 字", turn.answer.chars().count()));
+    } else if !live {
+        parts.push("无回答".into());
+    }
+    if !turn.changes.is_empty() {
+        parts.push(format!("{} 个文件改动", turn.changes.iter().map(|c| c.path.as_str()).collect::<HashSet<_>>().len()));
+    }
+    FoldScope { summary, detail: parts.join(" · ") }
+}
+
+/// 与 Kettu `_8` 同口径：去掉闭合围栏前末尾一个换行后统计行数，折叠时截到第 7 行末尾（含换行）。
+fn code_preview(code: &str) -> (usize, usize, &str) {
+    let body = code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code);
+    let line_count = if body.is_empty() { 1 } else { body.split('\n').count() };
+    if line_count <= FOLDED_LINES {
+        return (line_count, 0, code);
+    }
+    let cut = code
+        .match_indices('\n')
+        .nth(FOLDED_LINES - 1)
+        .map_or(code.len(), |(at, _)| at + 1);
+    (line_count, line_count - FOLDED_LINES, &code[..cut])
+}
+
 /// 超过 20 个逻辑行的代码块键，供「全部展开」只在点击时展开已有块。
 fn long_block_keys(turn: usize, answer: bool, text: &str) -> Vec<(usize, bool, usize)> {
     let mut keys = Vec::new();
     let mut cursor = 0;
     while let Some(block) = next_block(&text[cursor..]) {
-        if block.code.lines().count().max(1) > FOLD_OVER {
+        if block.closed && code_preview(block.code).0 > FOLD_OVER {
             keys.push((turn, answer, cursor + block.before.len()));
         }
         cursor += block.consumed;
