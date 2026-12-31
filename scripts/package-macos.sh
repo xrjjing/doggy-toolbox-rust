@@ -32,7 +32,15 @@ test -z "$(find "$sdk" -name '*.test.mjs')"
 cargo build --locked --release --jobs 2 --target-dir "$root/target" --bin doggy-toolbox
 cp "$root/target/release/doggy-toolbox" "$contents/MacOS/"
 [[ $(lipo -archs "$contents/MacOS/doggy-toolbox") == arm64 ]]
-sips -s format icns assets/brand.png --out "$resources/brand.icns"
+# sips 不能把 1024 图标直接写成 icns，用 iconutil 从图标集生成。
+iconset=$(mktemp -d)
+mkdir "$iconset/App.iconset"
+for s in 16 32 128 256 512; do
+    sips -z $s $s assets/app-icon.png --out "$iconset/App.iconset/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s*2)) $((s*2)) assets/app-icon.png --out "$iconset/App.iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset/App.iconset" -o "$resources/brand.icns"
+rm -rf "$iconset"
 version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
 /usr/bin/plutil -create xml1 "$contents/Info.plist"
 /usr/bin/plutil -insert CFBundleIdentifier -string com.xrjjing.doggy-toolbox "$contents/Info.plist"
