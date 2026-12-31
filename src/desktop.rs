@@ -183,6 +183,10 @@ impl Desktop {
             self.page = page;
             self.query = query;
             self.notice.clear();
+        } else if self.page == "settings" && self.ai_settings {
+            // AI 设置是对话页的子页，鼠标后退键也按原路返回对话。
+            self.page = "chat".into();
+            self.notice.clear();
         }
     }
     fn sidebar(&mut self, ui: &mut Ui<'_>, db: &Connection) -> f32 {
@@ -313,6 +317,13 @@ impl Desktop {
             } else if page == "usage" {
                 ui.title(label(page));
                 self.ai.usage_header(ui);
+            } else if page == "settings" && self.ai_settings {
+                // AI 设置由对话页齿轮进入，页头提供固定可见的返回入口，窄窗与滚动时也能点到。
+                if ui.button("返回对话").icon(Icon::ArrowLeft).outline().clicked() {
+                    self.back();
+                }
+                ui.title(label(page));
+                ui.spacer();
             } else {
                 ui.title(label(page));
                 ui.spacer();
@@ -491,4 +502,78 @@ fn usage_route_stays_in_current_workspace() {
     assert_eq!(app.page, "usage");
     assert!(app.space == Space::Tools);
     assert!(app.toolbox.origin.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn ai_settings_back_returns_to_chat_on_narrow_window() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionData, ActionRequest, Node, TreeId}};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    store::put(&db, "aiSettings", &serde_json::json!({"system": "初始提示"})).unwrap();
+    store::put(&db, "aiChatSessions", &serde_json::json!([{
+        "title": "原会话", "archived": false,
+        "turns": [{"question": "原问题", "answer": "原回答", "provider": "pi", "usage": "", "session": "", "error": ""}]
+    }])).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    let (mut theme, _) = app.themes();
+    theme.motion = 0.;
+    app.navigate(&db, "chat");
+    let mut window = Window::new(db, app);
+    let mut ctx = Context::new(theme);
+    let mut target = Offscreen::new(842., 550., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window| {
+        ctx.frame(target, window);
+        ctx.frame(target, window);
+    };
+    let text = |ctx: &Context| ctx.accessibility().nodes.iter()
+        .filter_map(|(_, n)| n.value().or_else(|| n.label())).collect::<Vec<_>>().join("\n");
+    let click = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, label: &str| {
+        let (id, node) = ctx.accessibility().nodes.into_iter().find(|(_, n)| {
+            (n.label() == Some(label) || n.value() == Some(label) || n.description() == Some(label))
+                && n.supports_action(Action::Click)
+        }).unwrap_or_else(|| panic!("缺少可点击项 {label}：\n{}", text(ctx)));
+        let rect = node.bounds().unwrap_or_else(|| panic!("{label} 缺少布局边界"));
+        assert!(rect.x0 >= 0. && rect.y0 >= 0. && rect.x1 <= 842. && rect.y1 <= 550., "窄窗下 {label} 越界：{rect:?}");
+        assert!(rect.x1 - rect.x0 > 20. && rect.y1 - rect.y0 > 10., "窄窗下 {label} 不可见：{rect:?}");
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+        }));
+        frame(ctx, target, window);
+    };
+    let set = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window,
+               select: &dyn Fn(&Node) -> bool, value: &str| {
+        let id = ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.supports_action(Action::SetValue) && select(n))
+            .unwrap_or_else(|| panic!("缺少输入框：\n{}", text(ctx))).0;
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue, target_tree: TreeId::ROOT, target_node: id,
+            data: Some(ActionData::Value(value.into())),
+        }));
+        frame(ctx, target, window);
+    };
+    frame(&mut ctx, &mut target, &mut window);
+    click(&mut ctx, &mut target, &mut window, "原会话");
+    assert!(text(&ctx).contains("原问题") && text(&ctx).contains("原回答"));
+    set(&mut ctx, &mut target, &mut window,
+        &|n| n.placeholder() == Some("输入问题，或从工具台带入复核草稿"), "未发送草稿");
+    assert!(text(&ctx).contains("未发送草稿"));
+
+    click(&mut ctx, &mut target, &mut window, "AI 设置");
+    assert_eq!(window.app.page, "settings");
+    assert!(window.app.ai_settings && text(&ctx).contains("保存 AI 设置"));
+    set(&mut ctx, &mut target, &mut window, &|n| n.label() == Some("系统提示"), "未保存提示");
+    click(&mut ctx, &mut target, &mut window, "返回对话");
+    assert_eq!(window.app.page, "chat");
+    assert!(text(&ctx).contains("原问题") && text(&ctx).contains("原回答") && text(&ctx).contains("未发送草稿"));
+    let saved: serde_json::Value = store::get(&window.db, "aiSettings").unwrap();
+    assert_eq!(saved["system"], "初始提示", "返回对话不得自动保存 AI 设置");
+
+    // 鼠标后退键与按钮共用同一返回逻辑。
+    click(&mut ctx, &mut target, &mut window, "AI 设置");
+    ctx.input.back = true;
+    frame(&mut ctx, &mut target, &mut window);
+    ctx.input.back = false;
+    assert_eq!(window.app.page, "chat");
+    assert_eq!(store::get::<serde_json::Value>(&window.db, "aiSettings").unwrap()["system"], "初始提示");
 }
