@@ -350,7 +350,8 @@ fn ledger_groups_narrow_pointer_and_search() {
     use cpui::{Context, Offscreen, accesskit::Role};
     let db = Connection::open_in_memory().unwrap();
     store::init(&db).unwrap();
-    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.page = "home".into();
     let mut ctx = Context::new(app.themes().0);
     let mut window = Window::new(db, app);
     let mut target = Offscreen::new(842., 550., 1.).unwrap();
@@ -512,6 +513,7 @@ fn search_card_and_back_restore_results_without_recounting() {
         store::init(&db).unwrap();
         let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
         app.prefs.reduce_motion = reduced;
+        app.page = "home".into();
         let (light, night) = app.themes();
         let mut ctx = Context::new(if dark { night } else { light });
         let mut window = Window::new(db, app);

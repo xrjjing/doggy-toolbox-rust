@@ -265,7 +265,9 @@ fn pet_drag_tracks_pointer_then_saves_and_scales_inside_window() {
     use cpui::{Context, Offscreen};
     let db = rusqlite::Connection::open_in_memory().unwrap();
     store::init(&db).unwrap();
-    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    // 宠物拖拽用例针对工具首页，启动默认页改为对话页后需显式指定。
+    app.page = "home".into();
     let mut ctx = Context::new(app.themes().0);
     let mut window = Window::new(db, app);
     let mut screen = Offscreen::new(1220., 810., 1.).unwrap();

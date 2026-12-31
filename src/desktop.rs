@@ -137,7 +137,8 @@ impl Desktop {
             wallpaper,
             wallpaper_preview: None,
             brand: Bitmap::from_png(include_bytes!("../assets/brand.png")).map_err(|e| e.to_string())?,
-            page: "home".into(),
+            // 主要用途是 AI 对话，启动直接进对话页。
+            page: "chat".into(),
             space: Space::Tools,
             query: String::new(),
             ai_settings: false,
