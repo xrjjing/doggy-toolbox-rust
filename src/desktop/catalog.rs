@@ -63,6 +63,7 @@ fn nav_aliases(key: &str) -> &'static str {
         "ledger" => "记账 账本 账单 收支 支出 收入 账户 转账 对账 分类 预算 统计 明细",
         "tasks" => "待办 清单 日历 看板 四象限 番茄钟 专注 成就 todo",
         "audio" => "音频转换 转码 语音合成 tts mp3 wav",
+        "video" => "屏保 屏保视频 转码 hevc 屏幕保护 screensaver 2560x1664",
         "usage" => "用量 统计 token 费用 消耗 余额 模型 使用量",
         _ => "",
     }
@@ -365,7 +366,7 @@ fn ledger_groups_narrow_pointer_and_search() {
     assert!(ctx.accessibility().nodes.iter().any(|(_,n)| n.role()==Role::MultilineTextInput));
     hit!(Tab,"音频转换");
     assert!(has(&ctx,"选择音频文件"));
-    for (query,title,key) in [("预算","记账本","ledger"),("番茄钟","任务管理","tasks"),("tts","音频工具","audio")] {
+    for (query,title,key) in [("预算","记账本","ledger"),("番茄钟","任务管理","tasks"),("tts","音频工具","audio"),("屏保","屏保转码","video")] {
         ctx.input.shortcuts.push(Shortcut::command('k'));
         ctx.frame(&mut target, &mut window);
         ctx.input.text.push_str(query);
@@ -423,6 +424,12 @@ fn every_tool_has_a_description() {
 fn usage_entry_is_public_and_searchable() {
     assert!(NAV.iter().any(|&(key, title, _)| key == "usage" && title == "用量统计"));
     assert!(nav_aliases("usage").contains("用量"));
+}
+
+#[test]
+fn video_entry_is_searchable() {
+    assert!(NAV.iter().any(|&(key, title, _)| key == "video" && title == "屏保转码"));
+    assert!(nav_aliases("video").contains("屏保"));
 }
 
 #[test]

@@ -74,6 +74,8 @@ DEEPLX_URL=http://127.0.0.1:1188/translate cargo run --locked -j 2
 
 macOS 默认用本机音色离线合成。选择 Edge 音色并点击合成后，文字会发送到 Microsoft 语音服务。此选项需要安装了 `edge-tts` 的 Python，可用 `DOGGY_TTS_PYTHON=/path/to/venv/bin/python cargo run --locked -j 2` 指定解释器。若服务拒绝请求，可切回本机音色。
 
+4. 屏保转码（`src/toolbox/video.rs`）：在 macOS 上安装支持 `hevc_videotoolbox` 的 FFmpeg，在「狗狗工具箱 → 屏保转码」选择文件或粘贴绝对路径，点击「开始转码」。可切换页面，转码完成前请保持应用运行。画面等比缩放后居中裁到 2560×1664，输出 4 Mbps、8 位 HEVC（hvc1），不保留音轨。文件以 `原文件主名_2560.mp4` 写入 `~/Library/Containers/com.apple.ScreenSaver.Engine.legacyScreenSaver/Data/Documents/`，同名不覆盖。转码不会安装插件或切换选片。已安装 VideoLoopSaver 时，在「系统设置 → 屏幕保护程序 → 选项」中选用新视频。
+
 记账本与任务管理分别保存到 SQLite 的 `ledger` 和 `tasks` 文档，随数据中心备份。恢复缺少这两个键的旧备份会保留已有记录。账本和任务内容未单独加密，请妥善保管备份。音频文件与合成原文不写入数据库或备份。
 
 ### 用量统计与自定义壁纸

@@ -27,6 +27,7 @@ const NAV: &[(&str, &str, Icon)] = &[
     ("ledger", "记账本", Icon::Wallet),
     ("tasks", "任务管理", Icon::Calendar),
     ("audio", "音频工具", Icon::Headphones),
+    ("video", "屏保转码", Icon::Film),
     ("usage", "用量统计", Icon::Sigma),
     ("commands", "命令管理", Icon::Terminal),
     ("credentials", "凭证管理", Icon::Key),

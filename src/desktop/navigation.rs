@@ -155,7 +155,7 @@ fn page_ownership_and_cross_workspace_routes() {
         for page in ["chat", "usage", "backup", "settings"] {
             assert!(space.for_page(page) == space, "{page} 不应切换工作区");
         }
-        for page in ["home", "favorites", "recent", "audio", "commands", "credentials", "prompts", "http"] {
+        for page in ["home", "favorites", "recent", "audio", "video", "commands", "credentials", "prompts", "http"] {
             assert!(space.for_page(page) == Space::Tools, "{page} 应归工具箱");
         }
         for &(key, _, _) in TOOLS {
@@ -183,7 +183,7 @@ fn page_ownership_and_cross_workspace_routes() {
     app.navigate(&db, "tasks");
     assert!(app.page == "tasks" && app.space == Space::Tasks);
     app.navigate(&db, "ledger");
-    for page in ["audio", "commands"] {
+    for page in ["audio", "video", "commands"] {
         app.navigate(&db, page);
         assert!(app.page == page && app.space == Space::Tools);
     }

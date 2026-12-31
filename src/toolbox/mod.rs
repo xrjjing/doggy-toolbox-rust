@@ -1,5 +1,6 @@
 //! 工具箱领域：把普通工具台、资料库与音频工具收拢在同一状态里。
 mod audio;
+mod video;
 
 use cpui::Ui;
 use doggy_library::Library;
@@ -10,6 +11,7 @@ pub(crate) struct Toolbox {
     tools: Workbench,
     pub(crate) library: Library,
     audio: audio::Audio,
+    video: video::Video,
     pub(crate) category: &'static str,
     pub(crate) origin: Option<(String, String)>,
 }
@@ -20,6 +22,7 @@ impl Toolbox {
             tools: Workbench::default(),
             library: Library::load(db)?,
             audio: audio::Audio::default(),
+            video: video::Video::default(),
             category: "",
             origin: None,
         })
@@ -33,6 +36,7 @@ impl Toolbox {
         match page {
             "commands" | "credentials" | "prompts" | "http" => self.library.ui(ui, page, db),
             "audio" => self.audio.ui(ui),
+            "video" => self.video.ui(ui),
             _ => self.tools.ui(ui, page),
         }
     }
@@ -97,13 +101,14 @@ mod tests {
         for page in ["base64", "commands", "prompts", "http"] {
             assert!(Toolbox::can_review(page), "{page}");
         }
-        for page in ["jwt", "credentials", "audio", "ledger"] {
+        for page in ["jwt", "credentials", "audio", "video", "ledger"] {
             assert!(!Toolbox::can_review(page), "{page}");
         }
         assert!(toolbox.review("commands").unwrap().contains("node price.js"));
         assert!(toolbox.review("base64").is_some());
         assert!(toolbox.review("jwt").is_none());
         assert!(toolbox.review("audio").is_none());
+        assert!(toolbox.review("video").is_none());
     }
 
     #[test]
@@ -122,6 +127,7 @@ mod tests {
         for (page, expected) in [
             ("commands", "新建命令"),
             ("audio", "选择音频文件"),
+            ("video", "选择视频文件"),
             ("base64", "Base64"),
         ] {
             let db = memory_db();
