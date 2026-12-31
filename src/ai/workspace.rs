@@ -28,6 +28,12 @@ impl Workspace {
         self.more = false;
         self.options = false;
     }
+
+    /// 从全局搜索打开会话时展开所属项目，保证侧栏能找到当前会话。
+    pub(super) fn reveal_chat(&mut self, cwd: &str) {
+        let root = project_root(cwd);
+        self.folded.remove(&root);
+    }
 }
 
 // 会话侧栏与主导航同源：浅色柔白微透、深色石墨黑，叠在整窗壁纸之上并保持正文对比。
@@ -945,7 +951,7 @@ impl Assistant {
 }
 
 impl Chat {
-    fn label(&self) -> &str {
+    pub(super) fn label(&self) -> &str {
         if self.title.trim().is_empty() {
             "未命名对话"
         } else {

@@ -139,6 +139,77 @@ impl Desktop {
                         });
                     });
             }
+            // 只在查询词变化时重扫会话，未输入时每帧重绘直接复用上结果。
+            let raw = self.query.trim();
+            if self.chat_search.0 != raw {
+                self.chat_search = (raw.to_owned(), self.ai.assistant.search_chats(raw));
+            }
+            let chat_hits = self.chat_search.1.clone();
+            if !chat_hits.is_empty() {
+                any = true;
+                let mut chosen = None;
+                ui.column().w_fill().gap(8).p(12).rounded(12)
+                    .bg(appearance::frosted_surface(t))
+                    .border(1, appearance::frosted_border(t))
+                    .shadow(14, 3, appearance::frosted_shadow(t))
+                    .children(|ui| {
+                        ui.text("会话").text_size(12).font_semibold().muted();
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            for hit in chat_hits {
+                                let index = hit.index;
+                                ui.key(("chat-hit", index), |ui| {
+                                    let (button_clicked, row) = ui
+                                        .row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .px(8)
+                                        .py(6)
+                                        .rounded(10)
+                                        .hover(|s| s.bg(t.muted.alpha(0.3)))
+                                        .children_with_response(|ui| {
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                                    ui.text(&hit.title)
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .w_fill()
+                                                        .tooltip(&hit.title);
+                                                    if hit.archived {
+                                                        ui.text("已归档").text_sm().muted();
+                                                    }
+                                                });
+                                                if !hit.snippet.is_empty() {
+                                                    ui.text(&hit.snippet)
+                                                        .text_sm()
+                                                        .muted()
+                                                        .truncate()
+                                                        .w_fill()
+                                                        .tooltip(&hit.snippet);
+                                                }
+                                            });
+                                            ui.button(&hit.title)
+                                                .icon(Icon::ChevronRight)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(&hit.title)
+                                                .tooltip(&hit.title)
+                                                .clicked()
+                                        });
+                                    if button_clicked || row.clicked() {
+                                        chosen = Some(index);
+                                    }
+                                });
+                            }
+                        });
+                    });
+                if let Some(index) = chosen {
+                    self.ai.assistant.open_chat(index);
+                    self.navigate(db, "chat");
+                    return;
+                }
+            }
         }
         if !any {
             let (icon, title, hint) = if !q.is_empty() { (Icon::Search, "没有匹配的结果", "试试工具名称、用途或资料标题。") }
@@ -475,5 +546,223 @@ fn search_card_and_back_restore_results_without_recounting() {
         ctx.input.push_key(Key::Escape);
         ctx.frame(&mut target, &mut window);
         assert!(window.app.query.is_empty());
+    }
+}
+
+#[test]
+fn search_finds_ai_chats_opens_chat_and_hides_card_without_hits() {
+    use cpui::{Context, Offscreen, Shortcut, accesskit::{Action, ActionRequest, Role, TreeId}};
+
+    let sessions = serde_json::json!([
+        {
+            "title": "发布检查清单",
+            "archived": false,
+            "turns": [{
+                "question": "如何发布？",
+                "answer": "先确认 RUST 所有权机制，再检查发布流程。",
+                "provider": "pi", "usage": "", "session": "", "error": ""
+            }]
+        },
+        {
+            "title": "旧归档记录",
+            "archived": true,
+            "turns": [{
+                "question": "复核",
+                "answer": "归档关键词 UNIQUEWORD 只在归档会话里。",
+                "provider": "pi", "usage": "", "session": "", "error": ""
+            }]
+        }
+    ]);
+    let load = || {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        store::put(&db, "aiChatSessions", &sessions).unwrap();
+        let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+        app.page = "home".into();
+        (db, app)
+    };
+    let has_session_card = |ctx: &Context| {
+        ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.role() == Role::Label && n.value() == Some("会话")
+        })
+    };
+    let all_text = |ctx: &Context| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_string))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (dark, width) in [(false, 842.), (true, 842.), (false, 480.), (true, 480.)] {
+        let (db, app) = load();
+        let (light, night) = app.themes();
+        let mut ctx = Context::new(if dark { night } else { light });
+        let mut window = Window::new(db, app);
+        let mut target = Offscreen::new(width, 660., 1.).unwrap();
+        ctx.frame(&mut target, &mut window);
+        ctx.frame(&mut target, &mut window);
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        ctx.frame(&mut target, &mut window);
+        ctx.input.text.push_str("rust");
+        ctx.frame(&mut target, &mut window);
+        ctx.frame(&mut target, &mut window);
+        assert_eq!(window.app.query, "rust");
+        let text = all_text(&ctx);
+        assert!(has_session_card(&ctx), "{width}/{dark} 缺少会话卡片\n{text}");
+        assert!(text.contains("发布检查清单"), "{width}/{dark} 缺少会话标题\n{text}");
+        assert!(text.contains("RUST 所有权机制"), "{width}/{dark} 缺少会话 snippet\n{text}");
+        assert!(!text.contains("旧归档记录"), "{width}/{dark} 不应列出未命中会话\n{text}");
+        for (_, node) in &ctx.accessibility().nodes {
+            if let Some(rect) = node.bounds() {
+                assert!(
+                    rect.x0 >= -1.5 && rect.x1 <= f64::from(width) + 1.5,
+                    "{width}/{dark} 节点越界 {rect:?}: {:?}",
+                    node.value().or_else(|| node.label())
+                );
+            }
+        }
+        let title_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some("发布检查清单"))
+            .map(|(_, n)| n.bounds().unwrap())
+            .unwrap_or_else(|| panic!("{width}/{dark} 缺少会话标题\n{text}"));
+        if width == 480. && dark {
+            // 点击标题正文（非箭头按钮）同样应打开会话。
+            ctx.input.pointer = Some((
+                ((title_rect.x0 + title_rect.x1) / 2.) as f32,
+                ((title_rect.y0 + title_rect.y1) / 2.) as f32,
+            ));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut window);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut window);
+            ctx.frame(&mut target, &mut window);
+        } else {
+            let id = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Button && n.label() == Some("发布检查清单"))
+                .unwrap_or_else(|| panic!("{width}/{dark} 缺少会话命中按钮\n{text}"))
+                .0;
+            assert!(ctx.accessibility_action(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            }));
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut window);
+            }
+        }
+        assert_eq!(window.app.page, "chat", "{width}/{dark}");
+        assert_eq!(window.app.ai.assistant.active_chat(), Some(0), "{width}/{dark}");
+        assert!(window.app.query.is_empty());
+        let opened = all_text(&ctx);
+        assert!(opened.contains("发布检查清单") || opened.contains("RUST 所有权机制"), "{width}/{dark} 打开后缺少会话内容\n{opened}");
+    }
+
+    // 只匹配工具时不出会话卡片。
+    let (db, app) = load();
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(842., 660., 1.).unwrap();
+    ctx.frame(&mut target, &mut window);
+    ctx.frame(&mut target, &mut window);
+    ctx.input.shortcuts.push(Shortcut::command('k'));
+    ctx.frame(&mut target, &mut window);
+    ctx.input.text.push_str("uuid");
+    ctx.frame(&mut target, &mut window);
+    ctx.frame(&mut target, &mut window);
+    let text = all_text(&ctx);
+    assert!(!has_session_card(&ctx), "只匹配工具不应出现会话卡片\n{text}");
+    assert!(text.contains("UUID 生成"), "{text}");
+
+    // 归档会话命中带标记，点击后侧栏切到已归档并选中该会话。
+    let (db, app) = load();
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(842., 660., 1.).unwrap();
+    ctx.frame(&mut target, &mut window);
+    ctx.frame(&mut target, &mut window);
+    ctx.input.shortcuts.push(Shortcut::command('k'));
+    ctx.frame(&mut target, &mut window);
+    ctx.input.text.push_str("uniqueword");
+    ctx.frame(&mut target, &mut window);
+    ctx.frame(&mut target, &mut window);
+    let text = all_text(&ctx);
+    assert!(has_session_card(&ctx), "{text}");
+    assert!(text.contains("旧归档记录") && text.contains("已归档"), "{text}");
+    let id = ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Button && n.label() == Some("旧归档记录"))
+        .unwrap_or_else(|| panic!("缺少归档会话按钮\n{text}"))
+        .0;
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: id,
+        data: None,
+    }));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut window);
+    }
+    assert_eq!(window.app.page, "chat");
+    assert_eq!(window.app.ai.assistant.active_chat(), Some(1));
+}
+
+#[test]
+#[ignore = "生成全局搜索会话卡片截图到 target/verification/phase4/search-chat-{light,dark}.png"]
+fn search_chat_card_snapshot() {
+    use cpui::{Context, Offscreen, Shortcut};
+    let sessions = serde_json::json!([
+        {
+            "title": "发布检查清单",
+            "archived": false,
+            "turns": [
+                {"question": "如何发布？", "answer": "先确认 RUST 所有权机制，再检查发布流程。", "provider": "pi", "usage": "", "session": "", "error": ""},
+                {"question": "再加一步", "answer": "把回归用例跑一遍。", "provider": "pi", "usage": "", "session": "", "error": ""}
+            ]
+        },
+        {
+            "title": "旧归档记录",
+            "archived": true,
+            "turns": [{"question": "复核", "answer": "归档关键词 UNIQUEWORD 只在归档会话里。", "provider": "pi", "usage": "", "session": "", "error": ""}]
+        }
+    ]);
+    for (dark, name) in [(false, "light"), (true, "dark")] {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        store::put(&db, "aiChatSessions", &sessions).unwrap();
+        let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+        app.page = "home".into();
+        let (light, night) = app.themes();
+        let mut ctx = Context::new(if dark { night } else { light });
+        let mut window = Window::new(db, app);
+        let mut target = Offscreen::new(842., 660., 1.).unwrap();
+        ctx.frame(&mut target, &mut window);
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        ctx.frame(&mut target, &mut window);
+        ctx.input.text.push_str("rust");
+        ctx.frame(&mut target, &mut window);
+        ctx.frame(&mut target, &mut window);
+        let snap = target.snapshot();
+        let rgba: Vec<u8> = snap.pixels.iter().flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        }).collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase4");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("search-chat-{name}.png")), cpui_render::png::encode(snap.width, snap.height, &rgba)).unwrap();
     }
 }

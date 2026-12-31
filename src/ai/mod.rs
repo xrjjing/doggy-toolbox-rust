@@ -333,6 +333,88 @@ impl Flight {
     }
 }
 
+const CHAT_HITS_MAX: usize = 8;
+const SNIPPET_CONTEXT: usize = 20;
+const SNIPPET_HEAD: usize = 40;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChatHit {
+    pub(super) index: usize,
+    pub(super) title: String,
+    pub(super) snippet: String,
+    pub(super) archived: bool,
+}
+
+fn clean_snippet(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn head_snippet(text: &str) -> String {
+    let cleaned = clean_snippet(text.trim());
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut out: String = chars.iter().take(SNIPPET_HEAD).collect();
+    if chars.len() > SNIPPET_HEAD {
+        out.push('…');
+    }
+    out
+}
+
+fn find_ci_span(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let mut lowered = String::new();
+    let mut map = Vec::new();
+    for (index, ch) in text.chars().enumerate() {
+        for lower in ch.to_lowercase() {
+            lowered.push(lower);
+            map.push(index);
+        }
+    }
+    let start_byte = lowered.find(needle_lower)?;
+    let start = lowered[..start_byte].chars().count();
+    let end = start + needle_lower.chars().count();
+    let orig_start = *map.get(start)?;
+    let orig_end = map.get(end.saturating_sub(1)).map_or(orig_start + 1, |index| index + 1);
+    Some((orig_start, orig_end))
+}
+
+fn around_snippet(text: &str, needle_lower: &str) -> Option<String> {
+    let cleaned = clean_snippet(text);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let (start, end) = find_ci_span(&cleaned, needle_lower)?;
+    let from = start.saturating_sub(SNIPPET_CONTEXT);
+    let to = (end + SNIPPET_CONTEXT).min(chars.len());
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    for ch in &chars[from..to] {
+        out.push(*ch);
+    }
+    if to < chars.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
 #[derive(Default)]
 pub struct Assistant {
     settings: Settings,
@@ -398,6 +480,76 @@ impl Assistant {
                 .iter()
                 .any(|m| m == module || m == "chat")
     }
+    pub(super) fn search_chats(&self, query: &str) -> Vec<ChatHit> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (index, chat) in self.history.iter().enumerate().rev() {
+            let title = chat.label().to_owned();
+            let title_hit = title.to_lowercase().contains(&needle);
+            let turn_hit = chat.turns.iter().any(|turn| {
+                turn.question.to_lowercase().contains(&needle)
+                    || turn.answer.to_lowercase().contains(&needle)
+                    || turn.error.to_lowercase().contains(&needle)
+            });
+            if !title_hit && !turn_hit {
+                continue;
+            }
+            let snippet = if title_hit {
+                chat.turns
+                    .iter()
+                    .find_map(|turn| {
+                        let answer = turn.answer.trim();
+                        (!answer.is_empty()).then(|| head_snippet(answer))
+                    })
+                    .unwrap_or_default()
+            } else {
+                chat.turns
+                    .iter()
+                    .find_map(|turn| {
+                        around_snippet(&turn.question, &needle)
+                            .or_else(|| around_snippet(&turn.answer, &needle))
+                            .or_else(|| around_snippet(&turn.error, &needle))
+                    })
+                    .unwrap_or_default()
+            };
+            hits.push(ChatHit {
+                index,
+                title,
+                snippet,
+                archived: chat.archived,
+            });
+            if hits.len() == CHAT_HITS_MAX {
+                break;
+            }
+        }
+        hits
+    }
+
+    pub(super) fn open_chat(&mut self, index: usize) {
+        let Some(chat) = self.history.get(index) else {
+            return;
+        };
+        let archived = chat.archived;
+        let cwd = chat
+            .session
+            .as_ref()
+            .map_or(self.settings.cwd.as_str(), |session| session.cwd.as_str())
+            .trim()
+            .to_owned();
+        self.show_archived = archived;
+        self.filter.clear();
+        self.workspace.reveal_chat(&cwd);
+        self.select_chat(Some(index), false);
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_chat(&self) -> Option<usize> {
+        self.active
+    }
+
     pub fn review(&mut self, input: String) -> Result<(), String> {
         if !self.allowed("chat") {
             return Err("对话已关闭".into());
@@ -1611,6 +1763,112 @@ mod tests {
             provider: "pi".into(),
             ..Default::default()
         }
+    }
+
+    fn search_chat(title: &str, archived: bool, turns: Vec<Turn>) -> Chat {
+        Chat {
+            title: title.into(),
+            archived,
+            turns,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn search_chats_matches_title_answer_case_insensitively_and_builds_snippets() {
+        let long_answer = format!("第一段回答正文\n{}", "续".repeat(40));
+        let around = format!("{}NEEDLE{}", "前".repeat(25), "后".repeat(25));
+        let assistant = Assistant {
+            history: vec![
+                search_chat("发布检查清单", false, vec![turn("如何发布？", &long_answer, "")]),
+                search_chat(
+                    "无关标题",
+                    false,
+                    vec![turn("问题", &format!("开头\n{around}\n结尾"), "ERROR-CODE")],
+                ),
+                search_chat("无回答的标题命中", false, vec![]),
+            ],
+            ..Default::default()
+        };
+        let hits = assistant.search_chats("发布");
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].index, hits[0].title.as_str(), hits[0].archived), (0, "发布检查清单", false));
+        assert!(hits[0].snippet.starts_with("第一段回答正文 续"), "{:?}", hits[0].snippet);
+        assert!(hits[0].snippet.ends_with('…'), "{:?}", hits[0].snippet);
+        assert!(!hits[0].snippet.contains('\n'));
+
+        let hits = assistant.search_chats("needle");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 1);
+        assert!(hits[0].snippet.starts_with('…'), "{:?}", hits[0].snippet);
+        assert!(hits[0].snippet.ends_with('…'), "{:?}", hits[0].snippet);
+        assert!(hits[0].snippet.contains("NEEDLE"), "{:?}", hits[0].snippet);
+        assert!(!hits[0].snippet.contains('\n'), "{:?}", hits[0].snippet);
+
+        let hits = assistant.search_chats("error-code");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 1);
+        assert!(hits[0].snippet.contains("ERROR-CODE"), "{:?}", hits[0].snippet);
+
+        let hits = assistant.search_chats("无回答的标题");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "");
+        assert!(assistant.search_chats("").is_empty());
+        assert!(assistant.search_chats("   ").is_empty());
+    }
+
+    #[test]
+    fn search_chats_returns_eight_newest_and_keeps_archived_flag() {
+        let history: Vec<Chat> = (0..10)
+            .map(|i| {
+                search_chat(
+                    &format!("会话{i}"),
+                    i == 2,
+                    vec![turn("问题", "都包含共同关键词 ALPHA", "")],
+                )
+            })
+            .collect();
+        let assistant = Assistant { history, ..Default::default() };
+        let hits = assistant.search_chats("alpha");
+        assert_eq!(hits.len(), 8);
+        assert_eq!(
+            hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![9, 8, 7, 6, 5, 4, 3, 2]
+        );
+        assert_eq!(
+            hits.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(),
+            vec!["会话9", "会话8", "会话7", "会话6", "会话5", "会话4", "会话3", "会话2"]
+        );
+        assert!(hits[7].archived);
+        assert!(hits[..7].iter().all(|hit| !hit.archived));
+        assert!(hits.iter().all(|hit| hit.snippet.contains("ALPHA")));
+    }
+
+    #[test]
+    fn open_chat_selects_chat_switches_archive_tab_and_clears_sidebar_filter() {
+        let mut archived = search_chat("归档会话", true, vec![]);
+        archived.session = Some(Session {
+            cwd: "/tmp/doggy-open-chat".into(),
+            provider: "pi".into(),
+            model: String::new(),
+            effort: String::new(),
+        });
+        let mut assistant = Assistant {
+            history: vec![search_chat("普通会话", false, vec![]), archived],
+            active: Some(0),
+            filter: "旧筛选".into(),
+            show_archived: false,
+            ..Default::default()
+        };
+        assistant.open_chat(1);
+        assert_eq!(assistant.active_chat(), Some(1));
+        assert!(assistant.show_archived);
+        assert!(assistant.filter.is_empty());
+        assistant.open_chat(0);
+        assert_eq!(assistant.active_chat(), Some(0));
+        assert!(!assistant.show_archived);
+        assistant.open_chat(99);
+        assert_eq!(assistant.active_chat(), Some(0));
     }
 
     #[test]

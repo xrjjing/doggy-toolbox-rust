@@ -104,6 +104,8 @@ pub struct Desktop {
     glass_preview: Option<u8>,
     folded_nav: bool,
     chat_nav_open: bool,
+    // 全局搜索结果按查询词缓存，避免每帧重扫全部会话正文。
+    chat_search: (String, Vec<crate::ai::ChatHit>),
     ledger: crate::ledger::Ledger,
     tasks: crate::tasks::Tasks,
     toolbox: Toolbox,
@@ -142,6 +144,7 @@ impl Desktop {
             glass_preview: None,
             folded_nav: false,
             chat_nav_open: false,
+            chat_search: (String::new(), Vec::new()),
             ledger: crate::ledger::Ledger::load(db)?,
             tasks: crate::tasks::Tasks::load(db)?,
             toolbox: Toolbox::load(db)?,
