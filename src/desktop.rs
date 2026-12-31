@@ -377,6 +377,9 @@ impl App for Window {
             control.focus_window(cpui::Window::MAIN);
         }
     }
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        self.app.ai.paint(tag, frame, rect);
+    }
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let db = &self.db;
         let app = &mut self.app;
@@ -507,7 +510,7 @@ fn usage_route_stays_in_current_workspace() {
 #[cfg(test)]
 #[test]
 fn ai_settings_back_returns_to_chat_on_narrow_window() {
-    use cpui::{Context, Offscreen, accesskit::{Action, ActionData, ActionRequest, Node, TreeId}};
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionData, ActionRequest, Node, Role, TreeId}};
     let db = Connection::open_in_memory().unwrap();
     store::init(&db).unwrap();
     store::put(&db, "aiSettings", &serde_json::json!({"system": "初始提示"})).unwrap();
@@ -552,11 +555,21 @@ fn ai_settings_back_returns_to_chat_on_narrow_window() {
         }));
         frame(ctx, target, window);
     };
+    let type_editor = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, value: &str| {
+        let id = ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.role() == Role::MultilineTextInput)
+            .unwrap_or_else(|| panic!("缺少输入区：\n{}", text(ctx))).0;
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Focus, target_tree: TreeId::ROOT, target_node: id, data: None,
+        }));
+        frame(ctx, target, window);
+        ctx.input.text.push_str(value);
+        frame(ctx, target, window);
+    };
     frame(&mut ctx, &mut target, &mut window);
     click(&mut ctx, &mut target, &mut window, "原会话");
     assert!(text(&ctx).contains("原问题") && text(&ctx).contains("原回答"));
-    set(&mut ctx, &mut target, &mut window,
-        &|n| n.placeholder() == Some("输入问题，或从工具台带入复核草稿"), "未发送草稿");
+    type_editor(&mut ctx, &mut target, &mut window, "未发送草稿");
     assert!(text(&ctx).contains("未发送草稿"));
 
     click(&mut ctx, &mut target, &mut window, "AI 设置");

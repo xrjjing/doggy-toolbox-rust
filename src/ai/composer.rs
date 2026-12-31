@@ -1,5 +1,5 @@
 //! 输入面板只改当前会话；未发送的新对话和复核草稿都不入库。
-use super::{Assistant, NativeSession, PROVIDERS, Session, Settings, agent_icon, pictures::Source, runtime};
+use super::{Assistant, NativeSession, PROVIDERS, Session, Settings, agent_icon, editor::Editor, pictures::Source, runtime};
 use cpui::{Align, Color, FileDialog, Gradient, IconName as Icon, Key, Shortcut, Side, Theme, Ui};
 use std::{sync::mpsc::{Receiver, TryRecvError}, time::Duration};
 use rusqlite::Connection;
@@ -27,6 +27,23 @@ pub(super) fn folder(ui: &mut Ui<'_>, key: impl std::hash::Hash + Copy, cwd: &mu
 }
 
 type SessionKey = (usize, Option<usize>, bool);
+
+/// 输入区跨帧复用的就地 Markdown 编辑器。
+#[derive(Default)]
+pub(super) struct Composer {
+    editor: Editor,
+}
+
+impl Composer {
+    #[cfg(test)]
+    pub(super) fn editor_scroll_row(&self) -> usize {
+        self.editor.scroll_row()
+    }
+
+    pub(super) fn paint(&self, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        self.editor.paint(frame, rect);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ModelPicker {
@@ -439,7 +456,7 @@ impl Assistant {
                     let (chat, thumbs) = self.current_and_thumbs();
                     chat.pictures.tray(ui, thumbs, db, &mut notice);
                     self.notice = notice;
-                    // 多行框会先消费回车。用上帧的控件标识同时确认当前焦点，避免截获搜索框和输入法选词。
+                    // 自定义编辑区会自己处理 Enter 换行。用上帧的控件标识同时确认当前焦点，避免截获搜索框和输入法选词。
                     let previous: Option<cpui::Response> = ui.local("chat-editor", || None);
                     let input = ui.input();
                     // 悬停提示也会占用 Esc，编辑器仍持有焦点时允许一次按键停止当前轮。
@@ -450,21 +467,24 @@ impl Assistant {
                         && previous.is_some_and(|editor| ui.key_pressed_on(&editor, Key::Enter))
                         && ui.take_key(Key::Enter);
                     let stop = running && escape && ui.input().preedit.is_empty() && ui.take_key(Key::Escape);
-                    let editor = ui
-                        .textarea(self.draft_mut())
-                        .w_fill()
-                        .unframed()
-                        .multiline(2)
-                        .max_rows(6)
-                        .placeholder("输入问题，或从工具台带入复核草稿")
-                        .response();
-                    ui.local_mut("chat-editor", || None, |last| *last = Some(editor));
-                    edited = editor.changed() && ui.theme().motion > 0. && !running;
-                    if editor.pasted() && let Some(image) = ui.clipboard_image() {
+                    let draft = match self.active {
+                        Some(i) => &mut self.history[i].draft,
+                        None if self.reviewing => &mut self.review_chat.draft,
+                        None => &mut self.new_chat.draft,
+                    };
+                    let editor = self.composer.editor.show(
+                        ui,
+                        draft,
+                        "输入问题，或从工具台带入复核草稿",
+                        key,
+                    );
+                    ui.local_mut("chat-editor", || None, |last| *last = Some(editor.response));
+                    edited = editor.changed && ui.theme().motion > 0. && !running;
+                    if editor.pasted && let Some(image) = ui.clipboard_image() {
                         self.add_images(vec![Source::Paste(image.into_png())]);
                     }
                     if std::mem::take(&mut self.focus_input) {
-                        ui.focus(&editor);
+                        ui.focus(&editor.response);
                     }
                     ui.row().w_fill().items_center().gap(2).children(|ui| {
                         if ui.button("添加图片").icon(Icon::Plus).icon_only().ghost()

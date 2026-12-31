@@ -1,6 +1,7 @@
 mod agent_icon;
 mod composer;
 mod dashboard;
+mod editor;
 mod import;
 mod messages;
 mod pictures;
@@ -343,6 +344,7 @@ pub struct Assistant {
     workspace: workspace::Workspace,
     import: import::Import,
     picker: composer::ModelPicker,
+    composer: composer::Composer,
     thumbs: pictures::Thumbs,
     reviewing: bool,
     focus_input: bool,
@@ -765,6 +767,12 @@ pub(crate) struct Ai {
     dashboard: dashboard::Dashboard,
 }
 impl Ai {
+    pub(crate) fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag == editor::TAG {
+            self.assistant.composer.paint(frame, rect);
+        }
+    }
+
     pub(crate) fn load(db: &Connection) -> Result<Self, String> {
         Ok(Self { assistant: Assistant::load(db)?, dashboard: dashboard::Dashboard::default() })
     }
@@ -795,6 +803,11 @@ mod tests {
         width: f32,
     }
     impl App for TestApp {
+        fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+            if tag == editor::TAG {
+                self.assistant.composer.paint(frame, rect);
+            }
+        }
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let width = self.width;
             let options = self.options;
@@ -908,6 +921,322 @@ mod tests {
         }
     }
 
+    fn editor_node(h: &Harness) -> Node {
+        h.nodes()
+            .into_iter()
+            .find(|node| node.role() == Role::MultilineTextInput)
+            .expect("缺少输入区节点")
+    }
+
+    fn focus_editor(h: &mut Harness) {
+        let node = editor_node(h);
+        click_node_center(h, &node);
+    }
+
+    #[test]
+    fn composer_editor_types_hides_inactive_markup_and_undoes_typing() {
+        let mut h = Harness::conversation(vec![]);
+        focus_editor(&mut h);
+        h.ctx.input.text.push_str("**粗** 正文\n尾");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "**粗** 正文\n尾");
+        assert_eq!(
+            editor_node(&h).value(),
+            Some("粗 正文\n尾"),
+            "非活动行应隐藏 Markdown 标记"
+        );
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "");
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z').shift());
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "**粗** 正文\n尾");
+    }
+
+    #[test]
+    fn composer_editor_shift_enter_breaks_line_and_select_all_replaces() {
+        let mut h = Harness::conversation(vec![]);
+        focus_editor(&mut h);
+        h.ctx.input.text.push_str("第一行");
+        h.frame();
+        h.frame();
+        h.ctx.input.push_shortcut(cpui::Shortcut::new(cpui::Key::Enter).shift());
+        h.ctx.input.shift = true;
+        h.frame();
+        h.frame();
+        h.ctx.input.shift = false;
+        assert_eq!(h.app.assistant.chat().draft, "第一行\n");
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        h.frame();
+        h.frame();
+        h.ctx.input.text.push_str("替换");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "替换");
+    }
+
+    #[test]
+    fn composer_editor_shows_ime_preedit_before_commit() {
+        let mut h = Harness::conversation(vec![]);
+        focus_editor(&mut h);
+        h.ctx.input.preedit = "ni".into();
+        h.ctx.input.preedit_cursor = Some((0, 1));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "");
+        assert_eq!(editor_node(&h).value(), Some("ni"));
+        h.ctx.input.preedit.clear();
+        h.ctx.input.preedit_cursor = None;
+        h.ctx.input.text.push_str("你");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "你");
+    }
+
+    #[test]
+    fn composer_editor_pointer_click_moves_caret_for_typing() {
+        let mut h = Harness::conversation(vec![]);
+        focus_editor(&mut h);
+        h.ctx.input.text.push_str("abcdef");
+        h.frame();
+        h.frame();
+        let rect = editor_node(&h).bounds().unwrap();
+        let point = ((rect.x0 + 1.) as f32, ((rect.y0 + rect.y1) / 2.) as f32);
+        h.ctx.input.pointer = Some(point);
+        h.frame();
+        h.ctx.input.pressed = true;
+        h.frame();
+        h.ctx.input.pressed = false;
+        h.ctx.input.released = true;
+        h.frame();
+        h.ctx.input.released = false;
+        h.ctx.input.pointer = None;
+        h.frame();
+        h.ctx.input.text.push_str("X");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "Xabcdef");
+    }
+
+    #[test]
+    fn composer_editor_enter_submits_without_inserting_newline() {
+        let mut h = Harness::conversation(vec![turn("原问题", "原回答", "")]);
+        h.type_draft("新问题");
+        h.app.db.execute_batch("CREATE TEMP TRIGGER deny_send BEFORE INSERT ON app_documents WHEN NEW.module_key='aiChatSessions' BEGIN SELECT RAISE(ABORT, '拒绝发送'); END;").unwrap();
+        h.ctx.input.push_key(cpui::Key::Enter);
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.notice.contains("拒绝发送"), "{}", h.app.assistant.notice);
+        assert_eq!(h.app.assistant.chat().draft, "新问题");
+        assert!(h.app.assistant.run.is_none());
+    }
+
+    #[test]
+    fn composer_editor_copies_cuts_and_pastes_text() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("abcdef");
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        h.frame();
+        h.frame();
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('c'));
+        let out = h.ctx.frame(&mut h.target, &mut h.app);
+        assert_eq!(out.clipboard.as_deref(), Some("abcdef"));
+        h.frame();
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('x'));
+        let out = h.ctx.frame(&mut h.target, &mut h.app);
+        assert_eq!(out.clipboard.as_deref(), Some("abcdef"));
+        assert_eq!(h.app.assistant.chat().draft, "");
+        h.frame();
+        h.frame();
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "abcdef");
+        h.ctx.input.push_key(cpui::Key::End);
+        h.frame();
+        h.frame();
+        h.ctx.input.shortcuts.push(cpui::Shortcut::command('v'));
+        h.ctx.input.text.push_str("PASTE");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "abcdefPASTE");
+    }
+
+    #[test]
+    fn composer_editor_caps_visible_rows_and_scrolls_to_caret() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("一");
+        let single = editor_node(&h).bounds().unwrap();
+        let single_h = single.y1 - single.y0;
+        h.type_draft("一\n二\n三\n四\n五\n六\n七\n八");
+        let many = editor_node(&h).bounds().unwrap();
+        let many_h = many.y1 - many.y0;
+        assert!((many_h / single_h - 6.).abs() < 0.2, "single={single_h} many={many_h}");
+        assert_eq!(h.app.assistant.composer.editor_scroll_row(), 2);
+        for _ in 0..6 {
+            h.ctx.input.push_key(cpui::Key::Up);
+            h.frame();
+            h.frame();
+        }
+        assert_eq!(h.app.assistant.composer.editor_scroll_row(), 1);
+    }
+
+    #[test]
+    fn composer_editor_renders_table_when_inactive_and_source_inside() {
+        let mut h = Harness::conversation(vec![]);
+        let draft = "| 项目 | 状态 | 负责人 |\n| --- | --- | --- |\n| 构建 | 通过 | 小林 |\n尾行";
+        h.type_draft(draft);
+        let text = h.all_text();
+        let value = editor_node(&h).value().unwrap_or_default().to_owned();
+        assert!(!text.contains("| --- |"), "非活动表格不应显示分隔行源码: {text}");
+        assert!(!value.contains('|'), "非活动表格不应显示管道: {value}");
+        assert!(value.contains("项目 状态 负责人"), "三列表格应显示对齐后的表头: {value}");
+        assert!(value.contains("构建 通过 小林"), "三列表格应显示对齐后的数据行: {value}");
+        h.ctx.input.push_key(cpui::Key::Up);
+        h.frame();
+        h.frame();
+        let value = editor_node(&h).value().unwrap_or_default().to_owned();
+        assert!(value.contains("| --- |"), "光标移入表格后应显示分隔行源码: {value}");
+        assert!(value.contains("| 项目 | 状态 | 负责人 |"), "光标移入表格后应显示完整源码: {value}");
+    }
+
+    #[test]
+    fn composer_editor_renders_existing_markdown_without_duplicate_preview() {
+        let draft = "## 小结\n\n- 完成 **缓存** 与 `预览`\n正文";
+        let assistant = Assistant {
+            history: vec![Chat {
+                title: "会话甲".into(),
+                turns: vec![turn("问题", "回答", "")],
+                draft: draft.into(),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        };
+        let h = Harness::new(assistant, memory_db(), false, 480., Theme::light());
+        assert_eq!(
+            editor_node(&h).value(),
+            Some("小结\n\n• 完成 缓存 与 预览\n正文"),
+            "首帧已有草稿也应就地渲染 Markdown"
+        );
+        assert_eq!(
+            h.nodes().iter().filter(|n| n.value().is_some_and(|v| v.contains("小结"))).count(),
+            1,
+            "Markdown 草稿只由就地编辑器渲染一次"
+        );
+        h.assert_fits(480.);
+        let mut h = h;
+        h.click("清空输入");
+        assert_eq!(h.app.assistant.chat().draft, "");
+        assert!(!h.nodes().iter().any(|n| n.value().is_some_and(|v| v.contains("小结"))));
+    }
+
+    #[test]
+    #[ignore = "生成编辑器长草稿每帧耗时，手动运行"]
+    fn editor_long_draft_frame_cost() {
+        let mut draft = String::new();
+        for i in 0..120 {
+            draft.push_str(&format!("第 {i} 段正文有 **加粗**、`代码` 与 [链接](https://ex.co/{i})。\n"));
+        }
+        for i in 0..60 {
+            draft.push_str(&format!("- 列表项 {i}\n"));
+        }
+        let assistant = Assistant {
+            history: vec![Chat {
+                title: "长草稿".into(),
+                turns: vec![turn("问题", "回答", "")],
+                draft: draft.clone(),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 842., Theme::light());
+        h.frame();
+        h.frame();
+        let start = std::time::Instant::now();
+        let frames = 60;
+        for _ in 0..frames { h.frame(); }
+        let per = start.elapsed().as_secs_f64() * 1000. / frames as f64;
+        println!("editor long draft: {:.3} ms/frame, draft bytes {}", per, draft.len());
+    }
+
+    #[test]
+    #[ignore = "离屏生成 phase5 就地编辑器明暗截图"]
+    fn editor_phase5_snapshots() {
+        let draft = "# 发布检查 **粗体** *斜体* `行内代码` [链接](https://example.com)\n正文行\n- 列表项\n- [x] 已完成任务\n> 引用说明\n---\n```rust\nlet ok = 1;\n```";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase5");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let assistant = Assistant {
+                history: vec![Chat {
+                    title: "编辑器验收".into(),
+                    turns: vec![turn("问题", "回答", "")],
+                    draft: draft.into(),
+                    ..Default::default()
+                }],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            let rect = editor_node(&h).bounds().unwrap();
+            let row_height = (rect.y1 - rect.y0) / 6.;
+            let point = (rect.x0 as f32 + 2., (rect.y0 + row_height * 1.5) as f32);
+            h.ctx.input.pointer = Some(point);
+            h.frame();
+            h.ctx.input.pressed = true;
+            h.frame();
+            h.ctx.input.pressed = false;
+            h.ctx.input.released = true;
+            h.frame();
+            h.ctx.input.released = false;
+            h.ctx.input.pointer = None;
+            h.frame();
+            h.frame();
+            assert_eq!(h.app.assistant.chat().draft, draft);
+            let value = editor_node(&h).value().unwrap_or_default().to_owned();
+            assert!(value.contains("发布检查") && value.contains("正文行"), "{name}: {value}");
+            assert!(!value.contains("**") && value.contains("粗体"), "{name}: 非活动行应渲染: {value}");
+            h.snapshot(&dir.join(format!("editor-{name}.png")));
+        }
+    }
+
+    #[test]
+    #[ignore = "离屏生成 phase6 表格截图"]
+    fn editor_phase6_table_snapshots() {
+        let draft = "| 项目 | 状态 | 负责人 |\n| :--- | :---: | ---: |\n| 构建 | 通过 | 小林 |\n\n| 超宽一 | 超宽二 | 超宽三 | 超宽四 | 超宽五 | 超宽六 | 超宽七 | 超宽八 | 超宽九 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 内容一 | 内容二 | 内容三 | 内容四 | 内容五 | 内容六 | 内容七 | 内容八 | 内容九 |";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase6");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let assistant = Assistant {
+                history: vec![Chat {
+                    title: "表格验收".into(),
+                    turns: vec![turn("问题", "回答", "")],
+                    draft: draft.into(),
+                    ..Default::default()
+                }],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            let value = editor_node(&h).value().unwrap_or_default().to_owned();
+            assert!(value.starts_with("项目 状态 负责人"), "{name}: 三列表格应渲染态显示: {value}");
+            assert!(!value.contains("| 项目 |"), "{name}: 三列表格非活动不应显示源码: {value}");
+            assert!(value.contains("构建 通过 小林"), "{name}: 缺少三列表格数据行: {value}");
+            assert!(value.contains("| 超宽一 |"), "{name}: 超宽表格应退回源码显示: {value}");
+            h.snapshot(&dir.join(format!("editor-table-{name}.png")));
+        }
+    }
+
     fn memory_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         store::init(&db).unwrap();
@@ -953,7 +1282,7 @@ mod tests {
             assert!(text.contains("还没有对话"), "缺少空态：{text}");
             assert!(
                 harness.nodes().iter().any(|node| {
-                    node.placeholder() == Some("输入问题，或从工具台带入复核草稿")
+                    node.description() == Some("输入问题，或从工具台带入复核草稿")
                 }),
                 "缺少输入区提示：{text}"
             );
@@ -1229,7 +1558,15 @@ mod tests {
         }
 
         fn type_draft(&mut self, value: &str) {
-            self.type_value(value, |node| node.role() == Role::MultilineTextInput);
+            let node = editor_node(self);
+            click_node_center(self, &node);
+            self.ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+            self.frame();
+            self.frame();
+            self.ctx.input.text.push_str(value);
+            self.frame();
+            self.frame();
+            assert_eq!(self.app.assistant.draft_mut().as_str(), value);
         }
 
         fn type_value(&mut self, value: &str, matches: impl Fn(&Node) -> bool) {
