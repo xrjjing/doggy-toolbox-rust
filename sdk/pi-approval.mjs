@@ -31,6 +31,7 @@ export default function (pi) {
       event.toolCallId,
     )
     if (!allow) return { block: true, reason: '未获本次操作授权' }
+    ctx.ui.notify('DOGGY_TOOL:' + JSON.stringify({ id: event.toolCallId, name: event.toolName }), 'info')
   })
   pi.on('tool_result', async (event, ctx) => {
     if (event.toolName !== 'write' && event.toolName !== 'edit') return

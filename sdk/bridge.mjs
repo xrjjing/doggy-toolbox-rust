@@ -11,6 +11,14 @@ import { approvals, approvedServers, approveTool, finishChange } from './permiss
 
 class BridgeError extends Error {}
 const send = (type, text = '') => process.stdout.write(JSON.stringify({ type, text }) + '\n')
+// 隐藏的思考和工具参数也属于真实进展，只报活动信号，不传内容或定时伪造心跳。
+let lastActivity = -Infinity
+function activity() {
+  const now = performance.now()
+  if (now - lastActivity < 1000) return
+  lastActivity = now
+  send('activity')
+}
 const controller = new AbortController()
 const { ask, reply } = approvals(controller.signal, send)
 let answered = false
@@ -282,6 +290,10 @@ class PiRpc {
       } else if (rec.method === 'notify') {
         const message = String(rec.message || '')
         if (message.startsWith('DOGGY_DIFF:')) send('diff', message.slice('DOGGY_DIFF:'.length))
+        if (message.startsWith('DOGGY_TOOL:')) {
+          const { id, name } = JSON.parse(message.slice('DOGGY_TOOL:'.length))
+          tool(id, name, '执行中')
+        }
       } else {
         try { this.write({ type: 'extension_ui_response', id: rec.id, cancelled: true }) } catch {}
       }
@@ -317,6 +329,16 @@ async function findPiSession(dir, id) {
     }
   }
   return scan(dir, 0)
+}
+// 服务端错误原文可能包含请求数据，只向界面返回可核实的类别和状态码。
+function piFailure(message = '') {
+  const status = String(message).match(/^([45]\d\d)\b/)?.[1]
+  if (status === '429') return '模型服务限流或额度不足（HTTP 429）'
+  if (status === '401' || status === '403') return `模型服务拒绝访问（HTTP ${status}），请检查鉴权和模型权限`
+  if (status) return `模型服务返回 HTTP ${status}`
+  if (/timed?\s*out|UND_ERR_\w+_TIMEOUT/i.test(message)) return '模型服务响应超时'
+  if (/UND_ERR_SOCKET|ECONNRESET|fetch failed/i.test(message)) return '模型服务连接中断'
+  return 'Pi 请求失败，请检查模型配置和网络'
 }
 async function pi(prompt, model, effort, request) {
   const { images, tools, sandbox, resume } = request
@@ -365,11 +387,17 @@ async function pi(prompt, model, effort, request) {
   const rpc = new PiRpc(child, event => {
     if (event.type === 'auto_retry_start') {
       answered = false
-      send('retry', `自动重试 ${event.attempt}/${event.maxAttempts}`)
+      send('retry', `${piFailure(event.errorMessage)}，自动重试 ${event.attempt}/${event.maxAttempts}`)
     }
     if (event.type === 'turn_start') send('step', '已开始本轮请求')
+    if (event.type === 'compaction_start') send('step', '正在压缩上下文')
+    if (event.type === 'compaction_end') send('step', event.result ? '上下文压缩完成' : '上下文压缩未完成')
+    // Pi 在审批之前就发送 start，此时工具还没有执行。
+    if (tools && event.type === 'tool_execution_start') tool(event.toolCallId, event.toolName, '准备调用')
+    if (event.type === 'tool_execution_update' || event.type === 'summarization_retry_scheduled') activity()
     if (event.type === 'message_update') {
       const part = event.assistantMessageEvent
+      if (part?.type === 'thinking_delta' || part?.type === 'toolcall_delta') activity()
       if (part?.type === 'thinking_start') send('thinking', '开始思考')
       if (part?.type === 'thinking_end') send('thinking', '思考结束')
       if (part?.type === 'text_delta') delta(part.delta)
@@ -385,8 +413,8 @@ async function pi(prompt, model, effort, request) {
         if (text) delta(text)
       }
     }
-    if (event.type === 'tool_execution_end' && event.durationMs !== undefined) {
-      tool(event.toolCallId, event.toolName, event.isError ? '失败' : '已完成')
+    if (tools && event.type === 'tool_execution_end') {
+      tool(event.toolCallId, event.toolName, event.durationMs === undefined ? '未执行' : event.isError ? '失败' : '已完成')
     }
     if (event.type === 'agent_settled' && !settled) {
       settled = true
@@ -417,13 +445,15 @@ async function pi(prompt, model, effort, request) {
     }
     const before = await rpc.request('get_session_stats').then(r => r.data || {}, () => null)
     controller.signal.throwIfAborted()
-    await rpc.request('prompt', {
+    const response = await rpc.request('prompt', {
       message: prompt,
       ...(blocks.length ? { images: blocks.map(({ mimeType, data }) => ({ type: 'image', data, mimeType })) } : {}),
     })
-    await done
-    if (controller.signal.aborted) throw new BridgeError('请求取消或超时')
-    if (lastStopReason === 'error') throw new BridgeError('Pi 请求失败，请检查模型配置和额度')
+    // Pi 在命令被本地处理时不会启动模型，也不会再发送 agent_settled。
+    if (response.data?.disposition === 'handled') throw new BridgeError('Pi 已在本地处理该输入，未发起模型请求')
+    const settledEvent = await done
+    if (controller.signal.aborted || settledEvent.aborted || lastStopReason === 'aborted') throw new BridgeError('Pi 请求已取消')
+    if (lastStopReason === 'error') throw new BridgeError(piFailure(lastMessage.errorMessage))
     const after = await rpc.request('get_session_stats').then(r => r.data || {}, () => null)
     const diff = (key, baseKey = key) => {
       const a = after?.tokens?.[key]
@@ -509,6 +539,7 @@ async function claude(prompt, model, effort, request) {
             const known = ['Read', 'Write', 'Edit', 'Grep', 'Glob'].includes(toolName)
               || (typeof toolName === 'string' && toolName.startsWith('mcp__'))
             const allow = known && await approveTool(toolName, event?.tool_input, ask, servers, [], id)
+            if (allow) tool(id, toolName, '执行中')
             output = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: allow ? 'allow' : 'deny' } }
           } else if (name === 'PostToolUse' || name === 'PostToolUseFailure') {
             const success = name === 'PostToolUse'
@@ -601,7 +632,10 @@ async function claude(prompt, model, effort, request) {
           const known = ['Read', 'Write', 'Edit', 'Grep', 'Glob'].includes(toolName)
             || (typeof toolName === 'string' && toolName.startsWith('mcp__'))
           allow = known && await approveTool(toolName, req.input, ask, servers, [], req.tool_use_id)
-          if (allow && req.tool_use_id) pendingControlTools.set(req.tool_use_id, toolName)
+          if (allow) {
+            tool(req.tool_use_id, toolName, '执行中')
+            if (req.tool_use_id) pendingControlTools.set(req.tool_use_id, toolName)
+          }
         }
         const response = allow
           ? { behavior: 'allow', updatedInput: req.input || {} }
@@ -614,6 +648,7 @@ async function claude(prompt, model, effort, request) {
     }
     if (rec.type === 'stream_event') {
       const block = rec.event || {}
+      if (block.type === 'content_block_delta' && block.delta?.type !== 'text_delta') activity()
       if (!rec.parent_tool_use_id && block.type === 'message_start') {
         if (!sawStart) { sawStart = true; send('step', '已开始本轮请求') }
         lastUsage = { ...block.message?.usage, model: block.message?.model }
@@ -658,7 +693,7 @@ async function claude(prompt, model, effort, request) {
       type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, client_composed: true,
     }) + '\n')
     const result = await resultPromise
-    if (controller.signal.aborted) throw new BridgeError('请求取消或超时')
+    controller.signal.throwIfAborted()
     if (result.is_error || result.subtype !== 'success') {
       await closeChild(child)
       const detail = `${stderr.text} ${JSON.stringify(result.errors || [])} ${typeof result.result === 'string' ? result.result : ''}`
@@ -807,11 +842,13 @@ async function codex(prompt, model, effort, request) {
       delta(params?.delta)
       return
     }
-    if (method === 'item/reasoning/summaryTextDelta') {
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      activity()
       return
     }
     if (method === 'item/started') {
       const item = params?.item
+      if (item?.type === 'reasoning') send('thinking', '开始思考')
       if (item?.type === 'commandExecution' || item?.type === 'mcpToolCall' || item?.type === 'fileChange') {
         const name = item.type === 'mcpToolCall' ? (item.tool || 'mcp') : item.type === 'fileChange' ? 'fileChange' : 'commandExecution'
         tool(item.id, name, '执行中')
@@ -824,8 +861,11 @@ async function codex(prompt, model, effort, request) {
         const seen = streamed.get(item.id) || ''
         if (!seen) delta(item.text)
         else if (typeof item.text === 'string' && item.text.length > seen.length && item.text.startsWith(seen)) delta(item.text.slice(seen.length))
-      } else if (item?.type === 'reasoning' && item.text?.trim() && first(item.id, 'summary')) {
-        send('summary', item.text)
+      } else if (item?.type === 'reasoning' && first(item.id, 'summary')) {
+        // app-server 的公开摘要在 summary 数组中，不读取原始推理内容。
+        const summary = Array.isArray(item.summary) ? item.summary.join('\n').trim() : ''
+        if (summary) send('summary', summary)
+        send('thinking', '思考结束')
       } else if (item?.type === 'commandExecution' || item?.type === 'mcpToolCall' || item?.type === 'fileChange') {
         const status = { completed: '已完成', failed: '失败', declined: '失败' }[item.status]
         const name = item.type === 'mcpToolCall' ? (item.tool || 'mcp') : item.type === 'fileChange' ? 'fileChange' : 'commandExecution'
@@ -838,7 +878,7 @@ async function codex(prompt, model, effort, request) {
       return
     }
     if (method === 'error') {
-      if (params?.willRetry === true) return
+      if (params?.willRetry === true) return activity()
       fail(new BridgeError('Codex 请求失败，请检查 API Key、模型和额度'))
       return
     }
@@ -893,7 +933,7 @@ async function codex(prompt, model, effort, request) {
     }
     await rpc('turn/start', { threadId: thread, input, ...(effort ? { effort } : {}) })
     await completion
-    if (controller.signal.aborted) throw new BridgeError('请求取消或超时')
+    controller.signal.throwIfAborted()
     const tokens = tokenUsage?.last || tokenUsage?.total
     send('metrics', JSON.stringify({
       mcp: 0,
@@ -933,8 +973,9 @@ async function runRequest(line) {
     const request = JSON.parse(line)
     const { provider, prompt, model, effort, action, images = [] } = request
     discovery = action === 'list_models'
-    timeout = setTimeout(() => controller.abort(), discovery ? 12000 : 180000)
+    // 对话由桌面端按空闲时间兜底，只有模型发现使用固定时限。
     if (discovery) {
+      timeout = setTimeout(() => controller.abort(), 12000)
       const models = await listModels(provider, request)
       controller.signal.throwIfAborted()
       for (const id of models) send('model', id)
@@ -956,7 +997,7 @@ async function runRequest(line) {
     const reason = e instanceof BridgeError ? e.message
       : discovery ? '无法读取本机 Agent 模型列表，请手动输入'
         : '本机 Agent 调用失败，请检查本机 CLI、配置、API Key 及网络'
-    send('error', controller.signal.aborted ? '请求取消或超时' : reason)
+    send('error', controller.signal.aborted ? (discovery ? '模型列表读取超时' : '请求已取消') : reason)
     process.exitCode = 1
   } finally {
     clearTimeout(timeout)

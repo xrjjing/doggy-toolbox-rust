@@ -14,6 +14,9 @@ pub struct Event {
     pub text: String,
 }
 
+// 给本机 Pi 默认的 300 秒网络空闲检测和最长 60 秒重试退避留出时间，不限制整轮时长。
+const CHAT_IDLE: Duration = Duration::from_secs(360);
+
 pub struct Run {
     child: Child,
     events: mpsc::Receiver<Result<Event, String>>,
@@ -331,7 +334,7 @@ impl Run {
         Ok(Self {
             child,
             events,
-            deadline: Instant::now() + Duration::from_secs(185),
+            deadline: Instant::now() + CHAT_IDLE,
             control: Some(control),
             awaiting_approval: false,
             _sandbox: sandbox,
@@ -345,19 +348,25 @@ impl Run {
             }
             return Ok(None);
         }
-        if Instant::now() > self.deadline {
-            return Err("SDK 响应超时".into());
-        }
         match self.events.try_recv() {
             Ok(e) => {
                 let event = e?;
+                self.deadline = Instant::now() + CHAT_IDLE;
                 if event.kind == "approval" {
                     self.awaiting_approval = true;
                 }
                 Ok(Some(event))
             }
+            Err(mpsc::TryRecvError::Empty)
+                if !self.awaiting_approval && Instant::now() >= self.deadline =>
+            {
+                Err(format!(
+                    "本机 Agent 连续 {} 分钟无响应，已超时。请检查模型服务和网络。",
+                    CHAT_IDLE.as_secs() / 60
+                ))
+            }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(_) => Err("SDK 提前退出，检查 sdk 目录依赖和 Node 版本".into()),
+            Err(_) => Err("本机 Agent 桥接提前退出，请检查 Node.js 和本机命令".into()),
         }
     }
     /// 一次回复只对当前显示的审批生效；重复点击不能授权下一个排队的操作。
@@ -371,6 +380,7 @@ impl Run {
             .send(serde_json::json!({"approve": allow}))
             .map_err(|_| "SDK 已停止")?;
         self.awaiting_approval = false;
+        self.deadline = Instant::now() + CHAT_IDLE;
         Ok(())
     }
     pub fn cancel(&mut self) {
@@ -412,6 +422,46 @@ mod tests {
         std::fs::write(&path, b"#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path
+    }
+
+    #[test]
+    fn chat_timeout_counts_only_idle_time_outside_approval() {
+        let (tx, events) = mpsc::channel();
+        let (control, replies) = mpsc::channel();
+        let mut run = Run {
+            child: Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+            events,
+            deadline: Instant::now(),
+            control: Some(control),
+            awaiting_approval: false,
+            _sandbox: None,
+        };
+        let mut allow = false;
+        // 界面恢复轮询时，先处理已排队的进展，不因窗口休眠误判。
+        for kind in ["activity", "delta", "approval", "approval"] {
+            run.deadline = Instant::now() - Duration::from_secs(1);
+            tx.send(Ok(Event {
+                kind: kind.into(),
+                text: String::new(),
+            }))
+            .unwrap();
+            assert_eq!(run.poll().unwrap().unwrap().kind, kind);
+            assert!(run.deadline > Instant::now() + Duration::from_secs(300));
+            if kind == "approval" {
+                run.deadline = Instant::now() - Duration::from_secs(1);
+                assert!(run.poll().unwrap().is_none());
+                run.approve(allow).unwrap();
+                assert_eq!(replies.recv().unwrap()["approve"], allow);
+                assert!(run.poll().unwrap().is_none());
+                allow = !allow;
+            }
+        }
+        run.deadline = Instant::now() - Duration::from_secs(1);
+        assert!(run.poll().err().unwrap().contains("超时"));
     }
 
     #[test]

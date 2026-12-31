@@ -29,7 +29,8 @@ function respond(res) {
   if (mode === 'codex') {
     const message = {type:'message',id:'msg_01',role:'assistant',content:[{type:'output_text',text:'OK'}]}
     send('response.created', {response:{id:'resp_01'}})
-    send('response.output_item.done', {item:message, output_index:0})
+    send('response.output_item.done', {item:{type:'reasoning',id:'rs_01',summary:[{type:'summary_text',text:'公开摘要'}]},output_index:0})
+    send('response.output_item.done', {item:message, output_index:1})
     send('response.completed', {response:{id:'resp_01',status:'completed',output:[message],
       usage:{input_tokens:10,input_tokens_details:{cached_tokens:2,cache_write_tokens:1},output_tokens:3,total_tokens:13}}})
     res.end()
@@ -55,6 +56,13 @@ const server = createServer(async (req, res) => {
   if (!body) {res.writeHead(404).end(); return}
   const payload = JSON.parse(body)
   requests.push({payload, key: req.headers.authorization || req.headers['x-api-key']})
+  if (mode === 'pi-thinking') {
+    res.writeHead(200, {'content-type':'text/event-stream'})
+    for (const delta of [{reasoning_content:'private-fixture'}, {content:'OK'}]) {
+      res.write(`data: ${JSON.stringify({choices:[{index:0, delta}]})}\n\n`)
+    }
+    return res.end('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+  }
   if (mode) return respond(res)
   res.writeHead(401, {'content-type': 'application/json'})
   res.end(JSON.stringify({type: 'error', error: {type: 'authentication_error', message: 'private-fixture'}}))
@@ -184,11 +192,18 @@ try {
     // Codex 始终保留向会话回消息的 message_user 命名空间；不得出现文件、执行或网络工具。
     for (const t of request.payload.tools || []) assert.ok(provider === 'codex' && t.name === 'message_user')
     assert.equal(events.at(-1).type, 'error')
+    if (provider === 'pi') assert.match(events.at(-1).text, /401/)
   }
+  mode = 'pi-thinking'
+  const thinking = await run('pi')
+  assert.equal(thinking.at(-1).type, 'done')
+  assert.ok(thinking.some(e => e.type === 'activity' && !e.text), '思考中应只发送空的活动信号')
+  assert.equal(thinking.filter(e => e.type === 'delta').map(e => e.text).join(''), 'OK')
   mode = 'codex'
   requests.length = 0
   const codexEvents = await run(mode, true)
   assert.equal(codexEvents.at(-1).type, 'done')
+  assert.deepEqual(codexEvents.filter(e => e.type === 'summary').map(e => e.text), ['公开摘要'])
   assert.ok(!codexEvents.some(e => ['approval', 'tool'].includes(e.type)), 'Codex 传入 tools:true 仍出现工具或审批')
   const codexTools = (requests[0].payload.tools || []).map(t => t.name || t.function?.name)
   assert.ok(codexTools.every(name => name === 'message_user'), `Codex 传入 tools:true 仍放开工具：${codexTools.join(',')}`)
@@ -247,6 +262,8 @@ try {
       const events = await run(mode, true, allow)
       console.log(mode, mcp ? 'MCP' : 'write', allow ? '允许' : '拒绝', events.map(e => e.type).join(','))
       assert.equal(events.filter(e => e.type === 'approval').length, mcp ? 3 : editing ? 2 : 1)
+      const running = events.filter(e => e.type === 'tool' && e.text.endsWith(' · 执行中'))
+      assert.equal(running.length, allow ? (editing ? 2 : 1) : 0, `${mode} 工具执行状态必须与实际授权一致`)
       if (allow) assert.equal(await readFile(output, 'utf8'), mcp ? 'hi' : 'edited-fixture')
       else await assert.rejects(readFile(output), {code:'ENOENT'})
       const path = output.slice(root.length + 1)
