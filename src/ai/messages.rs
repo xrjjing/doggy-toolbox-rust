@@ -1,5 +1,5 @@
 //! 消息阅读区。用户消息靠右，Agent 回答保持无大框正文；历史轮次只读。
-mod markdown;
+pub(super) mod markdown;
 
 use super::{PROVIDERS, Turn, agent_icon, empty_hint, pictures};
 use cpui::{IconName as Icon, Ui};
@@ -15,6 +15,8 @@ pub(super) struct View {
     details: HashMap<(usize, &'static str), bool>,
     // 代码块软换行开关，键与 code_folds 一致。
     code_wraps: HashSet<(usize, bool, usize)>,
+    // 正文解析与代码分词缓存；键含内容哈希与字号等排版条件，跨帧复用。
+    typeset: markdown::Typeset,
     // 最近一次点击复制的代码块，短暂显示「已复制」对勾反馈。
     copied_code: Option<(usize, bool, usize)>,
     // 代码块展开/收起后内容高度变化，冻结滚动位置两帧避免粘底自动跳走。
@@ -427,7 +429,7 @@ impl View {
     fn body(&mut self, ui: &mut Ui<'_>, turn: usize, answer: bool, text: &str) {
         let mut cursor = 0;
         while let Some(block) = next_block(&text[cursor..]) {
-            markdown::prose(ui, block.before);
+            markdown::prose_cached(ui, &mut self.typeset, block.before);
             let key = (turn, answer, cursor + block.before.len());
             ui.key(key, |ui| {
                 let t = ui.theme();
@@ -526,7 +528,7 @@ impl View {
                                 }
                             });
                         if folded && foldable {
-                            markdown::code_block_mode(ui, block.language, preview_code, wrapping);
+                            markdown::code_block_mode_cached(ui, &mut self.typeset, block.language, preview_code, wrapping);
                             // Kettu .block-frame-fold[data-folded]：透明到卡片底色的渐变提示下方还有隐藏行。
                             ui.column()
                                 .w_fill()
@@ -548,7 +550,7 @@ impl View {
                                 }
                             });
                         } else if !folded {
-                            markdown::code_block_mode(ui, block.language, block.code, wrapping);
+                            markdown::code_block_mode_cached(ui, &mut self.typeset, block.language, block.code, wrapping);
                             if foldable {
                                 ui.row().w_fill().justify_center().py(6).children(|ui| {
                                     let clicked = ui.with_theme(t.with_radius(999), |ui| {
@@ -565,7 +567,7 @@ impl View {
             });
             cursor += block.consumed;
         }
-        markdown::prose(ui, &text[cursor..]);
+        markdown::prose_cached(ui, &mut self.typeset, &text[cursor..]);
     }
 }
 
@@ -582,7 +584,7 @@ fn counts<'a>(ui: &mut Ui<'_>, edits: impl Iterator<Item = &'a super::Change>) {
 }
 
 impl super::Change {
-    fn show(&self, ui: &mut Ui<'_>) {
+    pub(super) fn show(&self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         ui.column().w_fill().gap(0).rounded(6).bordered().p(2).children(|ui| {
             if self.truncated { ui.badge("部分差异").warning(); }
