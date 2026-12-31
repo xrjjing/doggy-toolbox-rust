@@ -2,10 +2,13 @@ mod agent_icon;
 mod composer;
 mod dashboard;
 mod editor;
+mod files;
+mod git;
 mod import;
 mod messages;
 mod pictures;
 mod runtime;
+mod terminal;
 mod usage;
 mod workspace;
 use crate::{desktop::setting_section, store};
@@ -342,6 +345,9 @@ pub struct Assistant {
     new_chat: Chat,
     review_chat: Chat,
     workspace: workspace::Workspace,
+    files: files::Panel,
+    git: git::Panel,
+    terminal: terminal::Panel,
     import: import::Import,
     picker: composer::ModelPicker,
     composer: composer::Composer,
@@ -410,6 +416,9 @@ impl Assistant {
         self.active = active;
         self.reviewing = reviewing;
         self.workspace.switch();
+        self.files.on_switch();
+        self.git.on_switch();
+        self.terminal.on_switch();
         self.focus_input = true;
     }
     fn chat_mut(&mut self) -> &mut Chat {
@@ -2334,6 +2343,1008 @@ mod tests {
             assert!(h.all_text().contains("2 个文件有改动"));
             assert!(h.all_text().contains("+3") && h.all_text().contains("−3"));
         }
+    }
+
+    fn panel_demo_repo() -> (git::RepoStatus, Vec<(git::FileKey, Vec<Change>)>) {
+        let status = git::RepoStatus {
+            branch: "feature/git-panel".into(),
+            upstream: Some((2, 1)),
+            staged: vec![
+                git::File { status: 'M', path: "src/ai/workspace.rs".into(), old_path: None },
+                git::File {
+                    status: 'R',
+                    path: "src/ai/panel.rs".into(),
+                    old_path: Some("src/ai/old_panel.rs".into()),
+                },
+            ],
+            unstaged: vec![git::File { status: 'M', path: "src/ai/mod.rs".into(), old_path: None }],
+            untracked: vec![git::File { status: '?', path: "notes.md".into(), old_path: None }],
+        };
+        let diffs = vec![(
+            git::FileKey { group: git::Group::Staged, path: "src/ai/workspace.rs".into() },
+            vec![Change {
+                path: "src/ai/workspace.rs".into(),
+                start: 2,
+                before: "let old = 1;".into(),
+                after: "let new = 1;".into(),
+                truncated: false,
+            }],
+        )];
+        (status, diffs)
+    }
+
+    fn pointer_click_value(h: &mut Harness, value: &str) {
+        let rect = h
+            .nodes()
+            .into_iter()
+            .find(|node| node.value() == Some(value))
+            .unwrap_or_else(|| panic!("找不到节点 {value:?}\n{}", h.all_text()))
+            .bounds()
+            .unwrap();
+        let point = (((rect.x0 + rect.x1) / 2.) as f32, ((rect.y0 + rect.y1) / 2.) as f32);
+        h.ctx.input.pointer = Some(point);
+        h.frame();
+        h.ctx.input.pressed = true;
+        h.frame();
+        h.ctx.input.pressed = false;
+        h.ctx.input.released = true;
+        h.frame();
+        h.ctx.input.released = false;
+        h.ctx.input.pointer = None;
+        h.frame();
+    }
+
+    #[test]
+    fn git_panel_shows_status_expands_diff_and_fits_themes() {
+        for (name, mut theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for width in [480., 842.] {
+                let (status, diffs) = panel_demo_repo();
+                let mut assistant = Assistant {
+                    settings: Settings { cwd: "/tmp".into(), ..Default::default() },
+                    history: vec![Chat {
+                        title: "会话甲".into(),
+                        turns: vec![turn("问题", "回答", "")],
+                        session: Some(Session {
+                            cwd: "/tmp/doggy-git-panel".into(),
+                            provider: "pi".into(),
+                            model: String::new(),
+                            effort: String::new(),
+                        }),
+                        ..Default::default()
+                    }],
+                    active: Some(0),
+                    ..Default::default()
+                };
+                assistant.git.inject_for_test("/tmp/doggy-git-panel", status, diffs);
+                theme.motion = 0.;
+                let mut h = Harness::new(assistant, memory_db(), false, width, theme);
+                h.target = Offscreen::new(width, 900., 1.).unwrap();
+                h.ctx = Context::new(Theme { motion: 0., ..theme });
+                h.frame();
+                h.frame();
+
+                let bounds_of = |h: &Harness, value: &str| {
+                    h.nodes()
+                        .into_iter()
+                        .find(|node| node.value() == Some(value))
+                        .unwrap_or_else(|| panic!("{name}/{width}: 缺少节点 {value:?}\n{}", h.all_text()))
+                        .bounds()
+                        .unwrap()
+                };
+                let editor_y = h
+                    .nodes()
+                    .into_iter()
+                    .find(|node| node.role() == Role::MultilineTextInput)
+                    .unwrap()
+                    .bounds()
+                    .unwrap()
+                    .y0;
+                let answer_before = bounds_of(&h, "回答").y0;
+
+                h.click("仓库改动");
+                let text = h.all_text();
+                for expected in [
+                    "feature/git-panel",
+                    "+2 −1",
+                    "已暂存",
+                    "未暂存",
+                    "未跟踪",
+                    "src/ai/workspace.rs",
+                    "src/ai/old_panel.rs → src/ai/panel.rs",
+                    "src/ai/mod.rs",
+                    "notes.md",
+                ] {
+                    assert!(text.contains(expected), "{name}/{width}: 面板缺少 {expected:?}\n{text}");
+                }
+                assert!(!text.contains("let old = 1;"), "{name}/{width}: 未展开前不应显示差异");
+                for value in [
+                    "feature/git-panel",
+                    "src/ai/workspace.rs",
+                    "src/ai/old_panel.rs → src/ai/panel.rs",
+                    "notes.md",
+                ] {
+                    let rect = bounds_of(&h, value);
+                    assert!(rect.y1 > rect.y0, "{name}/{width}: 面板节点 {value:?} 高度为零");
+                    assert!(
+                        rect.y1 <= 900. + 1.5,
+                        "{name}/{width}: 面板节点 {value:?} 超出视口 {rect:?}"
+                    );
+                }
+
+                pointer_click_value(&mut h, "src/ai/workspace.rs");
+                let expanded = h.all_text();
+                assert!(expanded.contains("let old = 1;"), "{name}/{width}: 点击文件未展开旧行\n{expanded}");
+                assert!(expanded.contains("let new = 1;"), "{name}/{width}: 点击文件未展开新行\n{expanded}");
+                assert!(expanded.contains("2 −") && expanded.contains("2 +"), "{name}/{width}: 缺少差异行号");
+                let diff_y = bounds_of(&h, "let new = 1;").y0;
+                let row_y = bounds_of(&h, "src/ai/workspace.rs").y0;
+                assert!(diff_y > row_y, "{name}/{width}: 差异行未显示在文件行下方");
+                if width == 842. {
+                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase3");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    h.snapshot(&dir.join(format!("git-panel-{name}.png")));
+                }
+                h.assert_fits(width);
+
+                pointer_click_value(&mut h, "src/ai/workspace.rs");
+                assert!(!h.all_text().contains("let old = 1;"), "{name}/{width}: 再次点击未收起差异");
+                h.click("仓库改动");
+                assert!(!h.all_text().contains("feature/git-panel"), "{name}/{width}: 再次点击未收起面板");
+                assert!(h.app.assistant.git.status().is_none());
+                let answer_after = bounds_of(&h, "回答").y0;
+                let editor_after = h
+                    .nodes()
+                    .into_iter()
+                    .find(|node| node.role() == Role::MultilineTextInput)
+                    .unwrap()
+                    .bounds()
+                    .unwrap()
+                    .y0;
+                assert!(
+                    (answer_after - answer_before).abs() < 0.5,
+                    "{name}/{width}: 收起面板后对话区留下空白块 {answer_before} -> {answer_after}"
+                );
+                assert!((editor_after - editor_y).abs() < 0.5, "{name}/{width}: 收起面板后输入区位置变化");
+                h.assert_fits(width);
+            }
+        }
+    }
+
+    fn files_demo_data() -> (
+        std::collections::HashMap<String, Vec<files::Entry>>,
+        std::collections::HashMap<String, files::FileData>,
+    ) {
+        let mut dirs = std::collections::HashMap::new();
+        dirs.insert(
+            String::new(),
+            vec![
+                files::Entry { name: "docs".into(), rel: "docs".into(), is_dir: true },
+                files::Entry { name: "src".into(), rel: "src".into(), is_dir: true },
+                files::Entry { name: "README.md".into(), rel: "README.md".into(), is_dir: false },
+                files::Entry { name: "notes.txt".into(), rel: "notes.txt".into(), is_dir: false },
+            ],
+        );
+        dirs.insert(
+            "docs".into(),
+            vec![files::Entry {
+                name: "guide.md".into(),
+                rel: "docs/guide.md".into(),
+                is_dir: false,
+            }],
+        );
+        dirs.insert(
+            "src".into(),
+            vec![files::Entry { name: "main.rs".into(), rel: "src/main.rs".into(), is_dir: false }],
+        );
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "docs/guide.md".into(),
+            files::FileData::Text {
+                text: "# 项目指南\n\n这里是 **说明** 与 `let x = 1;`".into(),
+                truncated: false,
+            },
+        );
+        files.insert(
+            "README.md".into(),
+            files::FileData::Text { text: "# 项目说明\n\n用于面板截图".into(), truncated: false },
+        );
+        files.insert(
+            "src/main.rs".into(),
+            files::FileData::Text {
+                text: "fn main() {\n    println!(\"hi\");\n}".into(),
+                truncated: false,
+            },
+        );
+        (dirs, files)
+    }
+
+    fn cwd_assistant(cwd: &str) -> Assistant {
+        Assistant {
+            history: vec![Chat {
+                title: "会话甲".into(),
+                turns: vec![turn("问题", "回答", "")],
+                session: Some(Session {
+                    cwd: cwd.into(),
+                    provider: "pi".into(),
+                    model: String::new(),
+                    effort: String::new(),
+                }),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn files_panel_shows_tree_expands_md_preview_and_fits_themes() {
+        let cwd = "/tmp/doggy-files-panel";
+        for (name, mut theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for width in [480., 842.] {
+                let mut assistant = cwd_assistant(cwd);
+                let (dirs, files_data) = files_demo_data();
+                assistant.files.inject_for_test(cwd, dirs, files_data);
+                theme.motion = 0.;
+                let mut h = Harness::new(assistant, memory_db(), false, width, theme);
+                h.target = Offscreen::new(width, 900., 1.).unwrap();
+                h.ctx = Context::new(Theme { motion: 0., ..theme });
+                h.frame();
+                h.frame();
+
+                let bounds_of = |h: &Harness, value: &str| {
+                    h.nodes()
+                        .into_iter()
+                        .find(|node| node.value() == Some(value))
+                        .unwrap_or_else(|| panic!("{name}/{width}: 缺少节点 {value:?}\n{}", h.all_text()))
+                        .bounds()
+                        .unwrap()
+                };
+                let answer_before = bounds_of(&h, "回答").y0;
+                h.click("项目文件");
+                let text = h.all_text();
+                for expected in ["docs", "src", "README.md", "notes.txt"] {
+                    assert!(text.contains(expected), "{name}/{width}: 文件面板缺少 {expected:?}\n{text}");
+                }
+                assert!(!text.contains("guide.md"), "{name}/{width}: 未展开目录前不应列出子文件");
+                assert!(!text.contains("main.rs"), "{name}/{width}: 未展开目录前不应列出子文件");
+                for label in ["在访达中显示", "用默认应用打开"] {
+                    assert!(
+                        h.nodes().iter().any(|node| node.label() == Some(label)),
+                        "{name}/{width}: 文件行缺少按钮 {label}"
+                    );
+                }
+
+                pointer_click_value(&mut h, "docs");
+                assert!(h.all_text().contains("guide.md"), "{name}/{width}: 展开目录未出现子文件");
+                assert!(!h.all_text().contains("main.rs"), "{name}/{width}: 未展开目录不应出现子文件");
+
+                pointer_click_value(&mut h, "guide.md");
+                let preview = h.all_text();
+                assert!(preview.contains("项目指南"), "{name}/{width}: 点击 md 文件未渲染标题\n{preview}");
+                assert!(!preview.contains("文件过大，已截断"), "{name}/{width}: 小文件不应标记截断");
+                for value in ["README.md", "docs", "guide.md", "项目指南"] {
+                    let rect = bounds_of(&h, value);
+                    assert!(rect.y1 > rect.y0, "{name}/{width}: 面板节点 {value:?} 高度为零");
+                    assert!(rect.y1 <= 900. + 1.5, "{name}/{width}: 面板节点 {value:?} 超出视口 {rect:?}");
+                }
+                if width == 842. {
+                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase3");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    h.snapshot(&dir.join(format!("files-panel-{name}.png")));
+                }
+                h.assert_fits(width);
+
+                pointer_click_value(&mut h, "guide.md");
+                assert!(!h.all_text().contains("项目指南"), "{name}/{width}: 再次点击文件未收起预览");
+                pointer_click_value(&mut h, "docs");
+                assert!(!h.all_text().contains("guide.md"), "{name}/{width}: 再次点击目录未收起子树");
+                h.click("项目文件");
+                assert!(!h.all_text().contains("README.md"), "{name}/{width}: 再次点击未收起文件面板");
+                assert!(h.app.assistant.files.dir_state("").is_none());
+
+                let answers_after = bounds_of(&h, "回答").y0;
+                assert!(
+                    (answers_after - answer_before).abs() < 0.5,
+                    "{name}/{width}: 收起面板后对话区留下空白块 {answer_before} -> {answers_after}"
+                );
+                h.assert_fits(width);
+            }
+        }
+    }
+
+    #[test]
+    fn files_panel_renders_code_truncated_and_binary_previews() {
+        let cwd = "/tmp/doggy-files-preview";
+        let mut dirs = std::collections::HashMap::new();
+        dirs.insert(
+            String::new(),
+            vec![
+                files::Entry { name: "bin.dat".into(), rel: "bin.dat".into(), is_dir: false },
+                files::Entry { name: "big.txt".into(), rel: "big.txt".into(), is_dir: false },
+                files::Entry { name: "main.rs".into(), rel: "main.rs".into(), is_dir: false },
+            ],
+        );
+        let mut files_data = std::collections::HashMap::new();
+        files_data.insert(
+            "main.rs".into(),
+            files::FileData::Text { text: "fn main() {\n    println!(\"hi\");\n}".into(), truncated: false },
+        );
+        files_data.insert(
+            "big.txt".into(),
+            files::FileData::Text { text: "前面内容".into(), truncated: true },
+        );
+        files_data.insert("bin.dat".into(), files::FileData::Binary);
+        let mut assistant = cwd_assistant(cwd);
+        assistant.files.inject_for_test(cwd, dirs, files_data);
+        let mut h = Harness::new(assistant, memory_db(), false, 480., Theme::light());
+        h.click("项目文件");
+
+        pointer_click_value(&mut h, "main.rs");
+        assert!(h.all_text().contains("println"), "代码文件应按代码块渲染：{}", h.all_text());
+        h.assert_fits(480.);
+
+        pointer_click_value(&mut h, "main.rs");
+        pointer_click_value(&mut h, "big.txt");
+        let text = h.all_text();
+        assert!(text.contains("文件过大，已截断") && text.contains("前面内容"), "{text}");
+        h.assert_fits(480.);
+
+        pointer_click_value(&mut h, "big.txt");
+        pointer_click_value(&mut h, "bin.dat");
+        assert!(h.all_text().contains("二进制文件，无法预览"), "{}", h.all_text());
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn files_panel_large_tree_stays_within_half_window() {
+        let cwd = "/tmp/doggy-files-large";
+        let mut dirs = std::collections::HashMap::new();
+        let entries = (0..60)
+            .map(|index| files::Entry {
+                name: format!("file-{index:02}.txt"),
+                rel: format!("file-{index:02}.txt"),
+                is_dir: false,
+            })
+            .collect();
+        dirs.insert(String::new(), entries);
+        let mut files_data = std::collections::HashMap::new();
+        let long_text: String = (1..=80).map(|line| format!("第 {line} 行内容\n")).collect();
+        files_data.insert(
+            "file-00.txt".into(),
+            files::FileData::Text { text: long_text, truncated: false },
+        );
+        let mut assistant = cwd_assistant(cwd);
+        assistant.files.inject_for_test(cwd, dirs, files_data);
+        let theme = Theme::light();
+        let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+        h.target = Offscreen::new(842., 900., 1.).unwrap();
+        h.ctx = Context::new(Theme { motion: 0., ..theme });
+        h.frame();
+        h.frame();
+        let bounds_of = |h: &Harness, value: &str| {
+            h.nodes()
+                .into_iter()
+                .find(|node| node.value() == Some(value))
+                .unwrap_or_else(|| panic!("缺少节点 {value:?}\n{}", h.all_text()))
+                .bounds()
+                .unwrap()
+        };
+        let answer_before = bounds_of(&h, "回答").y0;
+        h.click("项目文件");
+        let text = h.all_text();
+        assert!(text.contains("file-00.txt"), "{text}");
+        let open_shift = bounds_of(&h, "回答").y0 - answer_before;
+        let panel_height = open_shift - 10.;
+        assert!(
+            panel_height > 80. && panel_height <= 450. + 1.5,
+            "60 条目目录树面板高度 {panel_height:.1} 应不超过窗口一半 450"
+        );
+        h.assert_fits(842.);
+
+        pointer_click_value(&mut h, "file-00.txt");
+        assert!(h.all_text().contains("第 1 行内容"), "{}", h.all_text());
+        let preview_shift = bounds_of(&h, "回答").y0 - answer_before;
+        let full_panel_height = preview_shift - 10.;
+        assert!(
+            full_panel_height <= 450. + 1.5,
+            "目录树与文件预览合计面板高度 {full_panel_height:.1} 应不超过窗口一半 450"
+        );
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn files_button_hides_without_cwd_and_missing_cwd_stays_one_line() {
+        let h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        assert!(!h.nodes().iter().any(|node| node.label() == Some("项目文件") || node.value() == Some("项目文件")));
+        drop(h);
+
+        let cwd = "/tmp/doggy-files-missing";
+        let mut assistant = cwd_assistant(cwd);
+        assistant.files.inject_for_test(cwd, std::collections::HashMap::new(), std::collections::HashMap::new());
+        let mut h = Harness::new(assistant, memory_db(), false, 480., Theme::light());
+        h.click("项目文件");
+        let text = h.all_text();
+        assert!(text.contains("目录不存在"), "{text}");
+        assert!(text.contains("项目文件"), "{text}");
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn git_and_files_panels_open_one_at_a_time() {
+        let cwd = "/tmp/doggy-both-panels";
+        let (status, diffs) = panel_demo_repo();
+        let (dirs, files_data) = files_demo_data();
+        let mut assistant = cwd_assistant(cwd);
+        assistant.git.inject_for_test(cwd, status, diffs);
+        assistant.files.inject_for_test(cwd, dirs, files_data);
+        let mut h = Harness::new(assistant, memory_db(), false, 842., Theme::light());
+        h.click("项目文件");
+        assert!(h.all_text().contains("README.md"));
+        assert!(!h.all_text().contains("feature/git-panel"));
+        // 开另一个面板会收起当前面板，不叠在对话上方。
+        h.click("仓库改动");
+        assert!(h.all_text().contains("feature/git-panel") && !h.all_text().contains("README.md"));
+        h.assert_fits(842.);
+        h.click("仓库改动");
+        assert!(!h.all_text().contains("README.md") && !h.all_text().contains("feature/git-panel"));
+        h.click("项目文件");
+        assert!(h.all_text().contains("README.md"));
+        h.assert_fits(842.);
+    }
+
+    fn terminal_placeholder_node(h: &Harness) -> Option<Node> {
+        h.nodes().into_iter().find(|node| node.placeholder() == Some("在当前目录运行命令"))
+    }
+
+    fn is_terminal_input(node: &Node) -> bool {
+        node.role() == Role::TextInput
+            && (node.placeholder() == Some("在当前目录运行命令") || node.placeholder().is_none())
+    }
+
+    fn terminal_input_node(h: &Harness) -> Option<Node> {
+        h.nodes().into_iter().find(is_terminal_input)
+    }
+
+    fn set_terminal_command(h: &mut Harness, value: &str) {
+        let id = h
+            .ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| is_terminal_input(node))
+            .unwrap()
+            .0;
+        assert!(h.ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: Some(cpui::accesskit::ActionData::Value(value.into())),
+        }));
+        h.frame();
+        h.frame();
+    }
+
+    fn wait_terminal_finished(h: &mut Harness, code: Option<i32>) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            h.frame();
+            if h.app.assistant.terminal.status() == terminal::Status::Finished(code) {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "等待命令结束超时：{:?}",
+                h.app.assistant.terminal.status()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.frame();
+        h.frame();
+    }
+
+    fn click_node_center(h: &mut Harness, node: &Node) {
+        let rect = node.bounds().unwrap();
+        let point = (((rect.x0 + rect.x1) / 2.) as f32, ((rect.y0 + rect.y1) / 2.) as f32);
+        h.ctx.input.pointer = Some(point);
+        h.frame();
+        h.ctx.input.pressed = true;
+        h.frame();
+        h.ctx.input.pressed = false;
+        h.ctx.input.released = true;
+        h.frame();
+        h.ctx.input.released = false;
+        h.ctx.input.pointer = None;
+        h.frame();
+    }
+
+    #[test]
+    fn terminal_panel_runs_command_shows_output_and_fits_themes() {
+        for (name, mut theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for width in [480., 842.] {
+                let assistant = cwd_assistant("/tmp");
+                theme.motion = 0.;
+                let mut h = Harness::new(assistant, memory_db(), false, width, theme);
+                h.target = Offscreen::new(width, 900., 1.).unwrap();
+                h.ctx = Context::new(Theme { motion: 0., ..theme });
+                h.frame();
+                h.frame();
+                h.click("运行命令");
+                assert!(terminal_placeholder_node(&h).is_some(), "{name}/{width}: 面板缺少命令输入框");
+                assert!(!h.all_text().contains("hello-terminal"), "{name}/{width}: 未运行前不应出现输出");
+                set_terminal_command(
+                    &mut h,
+                    "printf 'hello-terminal\\nsecond-line\\n'; printf 'stderr-terminal\\n' >&2",
+                );
+                h.click("运行");
+                wait_terminal_finished(&mut h, Some(0));
+                let text = h.all_text();
+                for expected in ["hello-terminal", "second-line", "stderr-terminal", "已完成"] {
+                    assert!(text.contains(expected), "{name}/{width}: 终端面板缺少 {expected:?}\n{text}");
+                }
+                h.assert_fits(width);
+                if width == 842. {
+                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase3");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    h.snapshot(&dir.join(format!("terminal-panel-{name}.png")));
+                }
+                h.click("运行命令");
+                assert!(terminal_placeholder_node(&h).is_none(), "{name}/{width}: 再次点击未收起面板");
+                assert!(!h.all_text().contains("hello-terminal"), "{name}/{width}: 收起面板后旧输出仍显示");
+                h.assert_fits(width);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_enter_runs_command_and_stop_button_is_reachable() {
+        let assistant = cwd_assistant("/tmp");
+        let theme = Theme::light();
+        let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+        h.target = Offscreen::new(842., 900., 1.).unwrap();
+        h.ctx = Context::new(Theme { motion: 0., ..theme });
+        h.frame();
+        h.frame();
+        h.click("运行命令");
+        let command = "printf 'enter-terminal\\n'";
+        set_terminal_command(&mut h, command);
+        let input = terminal_input_node(&h).expect("命令输入框");
+        click_node_center(&mut h, &input);
+        h.ctx.input.push_key(cpui::Key::Enter);
+        h.frame();
+        h.frame();
+        wait_terminal_finished(&mut h, Some(0));
+        assert!(h.all_text().contains("enter-terminal"), "{}", h.all_text());
+        h.assert_fits(842.);
+
+        set_terminal_command(&mut h, "sleep 5");
+        h.click("运行");
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.terminal.is_running());
+        assert!(h.all_text().contains("运行中"), "{}", h.all_text());
+        let started = Instant::now();
+        h.click("停止");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        h.frame();
+        h.frame();
+        assert!(!h.app.assistant.terminal.is_running());
+        let text = h.all_text();
+        assert!(text.contains("已停止"), "{text}");
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn terminal_button_hides_without_cwd_and_missing_cwd_is_one_line() {
+        let h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        assert!(
+            !h.nodes().iter().any(|node| node.label() == Some("运行命令") || node.value() == Some("运行命令")),
+            "无 cwd 时不应显示运行命令按钮"
+        );
+        drop(h);
+
+        let cwd = "/tmp/doggy-terminal-missing";
+        let assistant = cwd_assistant(cwd);
+        let theme = Theme::light();
+        let mut h = Harness::new(assistant, memory_db(), false, 480., theme);
+        h.target = Offscreen::new(480., 900., 1.).unwrap();
+        h.ctx = Context::new(Theme { motion: 0., ..theme });
+        h.frame();
+        h.frame();
+        h.click("运行命令");
+        assert_eq!(
+            h.nodes().iter().filter(|node| node.value() == Some("当前目录不存在")).count(),
+            1,
+            "{}",
+            h.all_text()
+        );
+        set_terminal_command(&mut h, "echo hi");
+        h.click("运行");
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert_eq!(
+            h.nodes().iter().filter(|node| node.value() == Some("当前目录不存在")).count(),
+            1,
+            "{text}"
+        );
+        assert!(!h.app.assistant.terminal.is_running());
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn git_files_and_terminal_panels_open_one_at_a_time() {
+        let cwd = "/tmp";
+        let (status, diffs) = panel_demo_repo();
+        let (dirs, files_data) = files_demo_data();
+        let mut assistant = cwd_assistant(cwd);
+        assistant.git.inject_for_test(cwd, status, diffs);
+        assistant.files.inject_for_test(cwd, dirs, files_data);
+        let theme = Theme::light();
+        let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+        h.target = Offscreen::new(842., 900., 1.).unwrap();
+        h.ctx = Context::new(Theme { motion: 0., ..theme });
+        h.frame();
+        h.frame();
+        h.click("运行命令");
+        set_terminal_command(&mut h, "printf 'three-panels\\n'");
+        h.click("运行");
+        wait_terminal_finished(&mut h, Some(0));
+        assert!(h.all_text().contains("three-panels"));
+
+        h.click("项目文件");
+        assert!(h.all_text().contains("README.md"));
+        assert!(!h.all_text().contains("three-panels") && !h.all_text().contains("feature/git-panel"));
+        h.click("仓库改动");
+        let text = h.all_text();
+        assert!(text.contains("feature/git-panel") && !text.contains("README.md") && !text.contains("three-panels"), "{text}");
+        h.assert_fits(842.);
+
+        h.click("仓库改动");
+        let text = h.all_text();
+        assert!(!text.contains("feature/git-panel") && !text.contains("README.md") && !text.contains("three-panels"));
+        h.click("项目文件");
+        assert!(h.all_text().contains("README.md") && !h.all_text().contains("three-panels"));
+        // 收起面板不中断也不清空命令输出，再打开仍能看到上一次结果。
+        h.click("运行命令");
+        let text = h.all_text();
+        assert!(text.contains("three-panels") && !text.contains("README.md") && !text.contains("feature/git-panel"), "{text}");
+        h.assert_fits(842.);
+    }
+
+    struct E2eDir {
+        path: std::path::PathBuf,
+    }
+
+    static E2E_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    impl E2eDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "doggy-ai-e2e-{tag}-{}-{}",
+                std::process::id(),
+                E2E_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &str {
+            self.path.to_str().unwrap()
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let path = self.path.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.path)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} 失败：{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        fn commit_all(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&[
+                "-c",
+                "user.name=Doggy E2E",
+                "-c",
+                "user.email=doggy-e2e@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                message,
+            ]);
+        }
+    }
+
+    impl Drop for E2eDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn wait_until_ui(h: &mut Harness, what: &str, mut ready: impl FnMut(&Harness) -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            h.frame();
+            if ready(h) {
+                break;
+            }
+            assert!(Instant::now() < until, "{what} 超时\n{}", h.all_text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.frame();
+        h.frame();
+    }
+
+    fn offscreen_at(assistant: Assistant, width: f32, theme: Theme) -> Harness {
+        let mut h = Harness::new(assistant, memory_db(), false, width, theme);
+        h.target = Offscreen::new(width, 900., 1.).unwrap();
+        h.ctx = Context::new(Theme { motion: 0., ..theme });
+        h.frame();
+        h.frame();
+        h
+    }
+
+    #[test]
+    fn git_panel_real_repo_end_to_end() {
+        let repo = E2eDir::new("git");
+        repo.git(&["init", "-q"]);
+        let branch = repo.git(&["symbolic-ref", "--short", "HEAD"]).trim().to_owned();
+        repo.write("app.txt", b"line1\nline2\nline3\n");
+        repo.commit_all("初始提交");
+        repo.write("app.txt", b"line1\nchanged-line\nline3\n");
+        repo.write("new-file.txt", b"untracked\n");
+
+        let other = E2eDir::new("git-other");
+        other.git(&["init", "-q"]);
+        other.write("only-other.txt", b"other\n");
+        other.commit_all("另一个仓库");
+        other.git(&["checkout", "-q", "-b", "topic-other"]);
+        let other_branch = other.git(&["symbolic-ref", "--short", "HEAD"]).trim().to_owned();
+        assert_ne!(branch, other_branch);
+
+        let mut assistant = cwd_assistant(repo.path());
+        assistant.history.push(Chat {
+            title: "会话乙".into(),
+            turns: vec![turn("问题乙", "回答乙", "")],
+            session: Some(Session {
+                cwd: other.path().into(),
+                provider: "pi".into(),
+                model: String::new(),
+                effort: String::new(),
+            }),
+            ..Default::default()
+        });
+        let mut h = offscreen_at(assistant, 842., Theme::light());
+        h.click("仓库改动");
+        wait_until_ui(&mut h, "Git 面板真实状态加载", |h| {
+            let text = h.all_text();
+            text.contains(&branch)
+                && text.contains("未暂存")
+                && text.contains("未跟踪")
+                && text.contains("app.txt")
+                && text.contains("new-file.txt")
+        });
+        h.assert_fits(842.);
+
+        pointer_click_value(&mut h, "app.txt");
+        wait_until_ui(&mut h, "Git 面板真实 diff 加载", |h| {
+            let text = h.all_text();
+            text.contains("changed-line")
+                && text.contains("2 −")
+                && text.contains("2 +")
+        });
+        assert!(h.all_text().contains("line2"), "{}", h.all_text());
+        h.assert_fits(842.);
+
+        h.click("刷新");
+        wait_until_ui(&mut h, "Git 面板刷新", |h| {
+            let text = h.all_text();
+            text.contains(&branch) && text.contains("app.txt") && text.contains("new-file.txt")
+        });
+        assert!(!h.all_text().contains("changed-line"), "刷新后应收起旧差异");
+        pointer_click_value(&mut h, "app.txt");
+        wait_until_ui(&mut h, "Git 面板刷新后重新展开 diff", |h| {
+            let text = h.all_text();
+            text.contains("changed-line") && text.contains("2 −") && text.contains("2 +")
+        });
+        h.assert_fits(842.);
+
+        h.app.assistant.select_chat(Some(1), false);
+        wait_until_ui(&mut h, "Git 面板切换 cwd 会话", |h| {
+            let text = h.all_text();
+            text.contains(&other_branch)
+                && text.contains("工作区干净")
+                && !text.contains(&branch)
+                && !text.contains("app.txt")
+                && !text.contains("new-file.txt")
+        });
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn files_panel_real_directory_end_to_end() {
+        let dir = E2eDir::new("files");
+        dir.write("docs/a.md", "# 项目文档标题\n\n正文内容\n".as_bytes());
+        dir.write("src/main.rs", b"fn main() {}\n");
+        dir.write("bin.dat", b"abc\0def");
+        dir.write("big.txt", "x".repeat(128 * 1024 + 256).as_bytes());
+
+        let mut h = offscreen_at(cwd_assistant(dir.path()), 842., Theme::light());
+        h.click("项目文件");
+        wait_until_ui(&mut h, "文件面板真实顶层目录", |h| {
+            let text = h.all_text();
+            text.contains("docs")
+                && text.contains("src")
+                && text.contains("bin.dat")
+                && text.contains("big.txt")
+                && !text.contains("a.md")
+                && !text.contains("main.rs")
+        });
+        h.assert_fits(842.);
+
+        pointer_click_value(&mut h, "docs");
+        wait_until_ui(&mut h, "文件面板真实子目录", |h| h.all_text().contains("a.md"));
+        pointer_click_value(&mut h, "a.md");
+        wait_until_ui(&mut h, "文件面板真实 Markdown 读取", |h| {
+            let text = h.all_text();
+            text.contains("项目文档标题") && text.contains("正文内容")
+        });
+        h.assert_fits(842.);
+
+        pointer_click_value(&mut h, "bin.dat");
+        wait_until_ui(&mut h, "文件面板真实二进制提示", |h| {
+            h.all_text().contains("二进制文件，无法预览")
+        });
+        h.assert_fits(842.);
+
+        pointer_click_value(&mut h, "big.txt");
+        wait_until_ui(&mut h, "文件面板真实超限截断提示", |h| {
+            h.all_text().contains("文件过大，已截断")
+        });
+        assert!(h.app.assistant.files.notice().is_none());
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn terminal_panel_real_command_end_to_end() {
+        let dir = E2eDir::new("terminal");
+        let mut assistant = cwd_assistant(dir.path());
+        assistant.history.push(Chat {
+            title: "会话乙".into(),
+            turns: vec![turn("问题乙", "回答乙", "")],
+            session: Some(Session {
+                cwd: dir.path().into(),
+                provider: "pi".into(),
+                model: String::new(),
+                effort: String::new(),
+            }),
+            ..Default::default()
+        });
+        let mut h = offscreen_at(assistant, 842., Theme::light());
+        h.click("运行命令");
+        set_terminal_command(&mut h, "printf 'e2e-ok\\n'");
+        h.click("运行");
+        wait_until_ui(&mut h, "命令真实执行完成", |h| {
+            matches!(h.app.assistant.terminal.status(), terminal::Status::Finished(Some(0)))
+                && h.all_text().contains("e2e-ok")
+                && h.all_text().contains("已完成")
+        });
+        h.assert_fits(842.);
+
+        set_terminal_command(&mut h, "sleep 5");
+        h.click("运行");
+        wait_until_ui(&mut h, "sleep 命令进入运行中", |h| {
+            h.app.assistant.terminal.is_running() && h.all_text().contains("运行中")
+        });
+        let started = Instant::now();
+        h.click("停止");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "停止耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(!h.app.assistant.terminal.is_running());
+        assert!(h.all_text().contains("已停止"), "{}", h.all_text());
+        h.assert_fits(842.);
+
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(!text.contains("e2e-ok") && !text.contains("已停止"), "切会话后应清空输出与状态\n{text}");
+        assert!(h.app.assistant.terminal.output().is_empty());
+        assert!(terminal_placeholder_node(&h).is_some(), "{text}");
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn git_panel_discards_old_results_when_switching_chat() {
+        let (status, diffs) = panel_demo_repo();
+        let session = Session {
+            cwd: "/tmp/doggy-git-panel".into(),
+            provider: "pi".into(),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let mut assistant = Assistant {
+            history: vec![
+                Chat {
+                    title: "会话甲".into(),
+                    turns: vec![turn("问题甲", "回答甲", "")],
+                    session: Some(session.clone()),
+                    ..Default::default()
+                },
+                Chat {
+                    title: "会话乙".into(),
+                    turns: vec![turn("问题乙", "回答乙", "")],
+                    session: Some(session),
+                    ..Default::default()
+                },
+            ],
+            active: Some(0),
+            ..Default::default()
+        };
+        assistant.git.inject_for_test("/tmp/doggy-git-panel", status, diffs);
+        let mut h = Harness::new(assistant, memory_db(), false, 842., Theme::light());
+        h.click("仓库改动");
+        pointer_click_value(&mut h, "src/ai/workspace.rs");
+        assert!(h.all_text().contains("let old = 1;"), "打开面板后应展开差异");
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(text.contains("feature/git-panel"), "切换会话后应重新读取当前仓库\n{text}");
+        assert!(!text.contains("let old = 1;"), "切换会话应丢弃旧展开结果");
+        assert!(matches!(h.app.assistant.git.status(), Some(git::StatusState::Ready(_))));
+    }
+
+    #[test]
+    fn git_button_hides_without_cwd_and_error_hint_stays_one_line() {
+        let h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        assert!(!h.nodes().iter().any(|node| node.label() == Some("仓库改动") || node.value() == Some("仓库改动")));
+        drop(h);
+
+        let mut assistant = Assistant {
+            history: vec![Chat {
+                title: "会话甲".into(),
+                turns: vec![turn("问题", "回答", "")],
+                session: Some(Session {
+                    cwd: "/tmp/doggy-git-error".into(),
+                    provider: "pi".into(),
+                    model: String::new(),
+                    effort: String::new(),
+                }),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        };
+        assistant.git.inject_error_for_test("/tmp/doggy-git-error", "不在 Git 仓库内");
+        let mut h = Harness::new(assistant, memory_db(), false, 480., Theme::light());
+        h.click("仓库改动");
+        let text = h.all_text();
+        assert!(text.contains("不在 Git 仓库内"), "{text}");
+        assert!(text.contains("刷新"), "{text}");
+        assert!(h.nodes().iter().any(|node| node.label() == Some("刷新") || node.value() == Some("刷新")));
+        h.assert_fits(480.);
     }
 
     #[test]

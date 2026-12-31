@@ -1,4 +1,6 @@
 //! 侧栏和消息区分别滚动；标题和输入面板不进入滚动容器。
+use super::files::{self, DirState, Entry};
+use super::git::{self, DiffState, Group, StatusState};
 use super::import::DIALOG;
 use super::{Assistant, Chat, agent_icon};
 use cpui::{Align, Color, IconName as Icon, Theme, Ui};
@@ -85,6 +87,9 @@ impl Assistant {
     /// 宿主传入剩余的整块区域。窄屏历史和对话互斥，宽屏收起侧栏后释放全部宽度。
     /// 返回是否请求宿主打开现有的 AI 设置页。
     pub fn ui(&mut self, ui: &mut Ui<'_>, db: &Connection) -> bool {
+        self.files.pump();
+        self.git.pump();
+        self.terminal.pump();
         let mut open_settings = false;
         let wide = ui.available_width() >= 750.;
         let t = ui.theme();
@@ -111,6 +116,15 @@ impl Assistant {
                 ui.column().fill().items_center().children(|ui| {
                     ui.column().fill().max_w(920).px(if wide { 24 } else { 12 }).pt(16).pb(16).gap(10).children(|ui| {
                         open_settings = self.header(ui, db, wide);
+                        if self.git.is_open() {
+                            ui.key("git-panel", |ui| self.git_panel(ui));
+                        }
+                        if self.files.is_open() {
+                            ui.key("files-panel", |ui| self.files_panel(ui));
+                        }
+                        if self.terminal.is_open() {
+                            ui.key("terminal-panel", |ui| self.terminal_panel(ui));
+                        }
                         ui.column()
                             .fill()
                             .gap(8)
@@ -503,6 +517,25 @@ impl Assistant {
     }
 
     fn header(&mut self, ui: &mut Ui<'_>, db: &Connection, wide: bool) -> bool {
+        let cwd = if self.git.is_open() || self.files.is_open() || self.terminal.is_open() {
+            self.git_cwd().map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(cwd) = &cwd {
+            self.git.sync(cwd, ui.waker());
+            self.files.sync(cwd, ui.waker());
+            self.terminal.sync(cwd);
+        } else {
+            if self.git.is_open() {
+                self.git.close();
+            }
+            if self.files.is_open() {
+                self.files.close();
+            }
+            self.terminal.sync("");
+        }
+        let has_cwd = self.git_cwd().is_some();
         let t = ui.theme();
         let open_settings = ui.row().w_fill().items_center().gap(6).drag_window().children(|ui| {
             if !wide || self.workspace.collapsed {
@@ -546,6 +579,11 @@ impl Assistant {
                 {
                     self.workspace.more = !self.workspace.more;
                     self.workspace.title_draft.clone_from(&chat.title);
+                    if self.workspace.more {
+                        self.git.close();
+                        self.files.close();
+                        self.terminal.close();
+                    }
                 }
             } else {
                 ui.text(if self.reviewing {
@@ -554,6 +592,68 @@ impl Assistant {
                     "新会话"
                 })
                 .w_fill().font_semibold();
+            }
+            if has_cwd {
+                // 面板打开时按钮改用描边态，看得出当前展开的是哪个。
+                let opened = self.git.is_open();
+                let button = ui
+                    .button("仓库改动")
+                    .icon(Icon::GitBranch)
+                    .icon_only()
+                    .tooltip("仓库改动")
+                    .aria_label("仓库改动")
+                    .small();
+                let clicked = if opened { button.outline() } else { button.ghost() }.clicked();
+                if clicked && let Some(cwd) = self.git_cwd().map(str::to_owned) {
+                    // 顶部三个项目面板同时只留一个，避免叠起来把对话挤下去。
+                    let opening = !opened;
+                    self.files.close();
+                    self.terminal.close();
+                    self.git.toggle(&cwd, ui.waker());
+                    if opening {
+                        self.workspace.more = false;
+                    }
+                }
+            }
+            if has_cwd {
+                let opened = self.files.is_open();
+                let button = ui
+                    .button("项目文件")
+                    .icon(Icon::Folder)
+                    .icon_only()
+                    .tooltip("项目文件")
+                    .aria_label("项目文件")
+                    .small();
+                let clicked = if opened { button.outline() } else { button.ghost() }.clicked();
+                if clicked && let Some(cwd) = self.git_cwd().map(str::to_owned) {
+                    let opening = !opened;
+                    self.git.close();
+                    self.terminal.close();
+                    self.files.toggle(&cwd, ui.waker());
+                    if opening {
+                        self.workspace.more = false;
+                    }
+                }
+            }
+            if has_cwd {
+                let opened = self.terminal.is_open();
+                let button = ui
+                    .button("运行命令")
+                    .icon(Icon::Terminal)
+                    .icon_only()
+                    .tooltip("运行命令")
+                    .aria_label("运行命令")
+                    .small();
+                let clicked = if opened { button.outline() } else { button.ghost() }.clicked();
+                if clicked && let Some(cwd) = self.git_cwd().map(str::to_owned) {
+                    let opening = !opened;
+                    self.git.close();
+                    self.files.close();
+                    self.terminal.toggle(&cwd);
+                    if opening {
+                        self.workspace.more = false;
+                    }
+                }
             }
             ui.button("AI 设置").icon(Icon::Settings).icon_only().small().ghost()
                 .tooltip("AI 设置").clicked()
@@ -613,6 +713,178 @@ impl Assistant {
             }
         }
         open_settings
+    }
+
+    fn git_cwd(&self) -> Option<&str> {
+        let chat = self.chat();
+        let cwd = chat
+            .session
+            .as_ref()
+            .map_or(self.settings.cwd.as_str(), |session| session.cwd.as_str())
+            .trim();
+        (!cwd.is_empty()).then_some(cwd)
+    }
+
+    fn git_panel(&mut self, ui: &mut Ui<'_>) {
+        self.git.pump();
+        let action = {
+            let panel = &self.git;
+            let t = ui.theme();
+            ui.column()
+                .w_fill()
+                .gap(8)
+                .p(10)
+                .rounded(14)
+                .bg(t.surface.mix(t.background, 0.25).alpha(if t.is_dark() { 0.78 } else { 0.82 }))
+                .border(1, t.border.alpha(0.85))
+                .children(|ui| git_panel_content(ui, panel, t))
+        };
+        if action.refresh {
+            self.git.refresh(ui.waker());
+        }
+        if let Some((group, file)) = action.toggle {
+            self.git.toggle_file(group, &file, ui.waker());
+        }
+    }
+
+    fn files_panel(&mut self, ui: &mut Ui<'_>) {
+        self.files.pump();
+        let t = ui.theme();
+        let window_h = ui.window_size().1;
+        // 目录树与文件预览共享窗口一半的高度预算，再预留卡片内边距、顶行与间隔。
+        let content_budget = (window_h * 0.5 - 64.).max(96.);
+        let tree_max = (window_h * 0.28).min(content_budget * 0.6).max(48.);
+        let preview_max = (content_budget - tree_max).max(48.);
+        let action = ui
+            .column()
+            .w_fill()
+            .gap(8)
+            .p(10)
+            .rounded(14)
+            .bg(t.surface.mix(t.background, 0.25).alpha(if t.is_dark() { 0.78 } else { 0.82 }))
+            .border(1, t.border.alpha(0.85))
+            .children(|ui| {
+                let mut action = FilesPanelAction::default();
+                files_panel_header(ui, &self.files, t);
+                if matches!(self.files.dir_state(""), Some(DirState::Ready(_))) {
+                    ui.scroll().w_fill().max_h(tree_max).children(|ui| {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            files_tree(ui, &self.files, "", 0, &mut action, t);
+                        });
+                    });
+                }
+                if self.files.has_preview() {
+                    ui.column().w_fill().h(1).bg(t.border.alpha(0.6)).children(|_| {});
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(preview_max)
+                        .children(|ui| self.files.preview(ui));
+                }
+                if let Some(notice) = self.files.notice() {
+                    ui.text(notice)
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(notice);
+                }
+                action
+            });
+        if let Some(rel) = action.dir {
+            self.files.toggle_dir(&rel, ui.waker());
+        }
+        if let Some(rel) = action.file {
+            self.files.toggle_file(&rel, ui.waker());
+        }
+        if let Some(rel) = action.reveal {
+            self.files.reveal(&rel, ui.waker());
+        }
+        if let Some(rel) = action.open {
+            self.files.open_default(&rel, ui.waker());
+        }
+    }
+
+    fn terminal_panel(&mut self, ui: &mut Ui<'_>) {
+        self.terminal.pump();
+        let t = ui.theme();
+        let running = self.terminal.is_running();
+        let label = self.terminal.status_label();
+        let notice = self.terminal.notice().map(str::to_owned);
+        let can_run = !running && !self.terminal.command().trim().is_empty();
+        let mut run = false;
+        let mut stop = false;
+        let mut area = None;
+        ui.column()
+            .w_fill()
+            .gap(8)
+            .p(10)
+            .rounded(14)
+            .bg(t.surface.mix(t.background, 0.25).alpha(if t.is_dark() { 0.78 } else { 0.82 }))
+            .border(1, t.border.alpha(0.85))
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    let submitted = ui
+                        .text_input(self.terminal.command_mut())
+                        .small()
+                        .w_fill()
+                        .placeholder("在当前目录运行命令")
+                        .submitted();
+                    if submitted {
+                        run = true;
+                    }
+                    if ui.button("运行").small().primary().disabled(!can_run).clicked() {
+                        run = true;
+                    }
+                });
+                if let Some(label) = label.as_deref() {
+                    if running {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.text(label).text_sm().text_color(t.accent).w_fill();
+                            if ui.button("停止").small().ghost().clicked() {
+                                stop = true;
+                            }
+                        });
+                    } else {
+                        ui.text(label).text_sm().muted().w_fill();
+                    }
+                }
+                if let Some(notice) = notice.as_deref() {
+                    ui.text(notice)
+                        .text_sm()
+                        .text_color(t.warning)
+                        .w_fill()
+                        .truncate()
+                        .tooltip(notice);
+                }
+                if self.terminal.truncated() {
+                    ui.text("输出过长，仅显示末尾")
+                        .text_sm()
+                        .text_color(t.warning)
+                        .w_fill();
+                }
+                if !self.terminal.output().is_empty() {
+                    let output_max_h = ui.window_size().1 * 0.45;
+                    let (_, response) = ui
+                        .scroll()
+                        .w_fill()
+                        .max_h(output_max_h)
+                        .children_with_response(|ui| {
+                            ui.text(self.terminal.output()).mono().text_sm().w_fill();
+                        });
+                    area = Some(response);
+                }
+            });
+        if let Some(area) = area
+            && self.terminal.take_scroll_end()
+        {
+            ui.scroll_to_end(&area);
+        }
+        if run {
+            self.terminal.run(ui.waker());
+        }
+        if stop {
+            self.terminal.stop();
+        }
     }
 
     fn conversation(&mut self, ui: &mut Ui<'_>, db: &Connection) {
@@ -688,6 +960,319 @@ impl Chat {
                     || turn.error.contains(query)
                     || turn.provider.contains(query)
             })
+    }
+}
+
+
+#[derive(Default)]
+struct GitPanelAction {
+    refresh: bool,
+    toggle: Option<(git::Group, git::File)>,
+}
+
+fn status_color(status: char, t: Theme) -> Color {
+    match status {
+        'A' => t.success,
+        'D' => t.danger,
+        'M' | 'R' | 'C' | 'T' | 'U' => t.warning,
+        _ => t.muted_foreground,
+    }
+}
+
+fn git_panel_content(ui: &mut Ui<'_>, panel: &git::Panel, t: Theme) -> GitPanelAction {
+    let mut action = GitPanelAction::default();
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        match panel.status() {
+            Some(StatusState::Ready(status)) => {
+                ui.icon(Icon::GitBranch).size(14).text_color(t.muted_foreground);
+                ui.text(&status.branch)
+                    .font_semibold()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(status.branch.as_str());
+                if let Some((ahead, behind)) = status.upstream {
+                    ui.text(format!("+{ahead} −{behind}"))
+                        .text_sm()
+                        .muted()
+                        .tooltip(format!("领先上游 {ahead} 个提交，落后 {behind} 个提交"));
+                }
+            }
+            Some(StatusState::Loading) | None => {
+                ui.text("正在读取仓库状态…").text_sm().muted().w_fill();
+            }
+            Some(StatusState::Error(error)) => {
+                ui.text(error)
+                    .text_sm()
+                    .muted()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(error.as_str());
+            }
+        }
+        if ui
+            .button("刷新")
+            .icon(Icon::Refresh)
+            .small()
+            .ghost()
+            .tooltip("刷新仓库状态")
+            .clicked()
+        {
+            action.refresh = true;
+        }
+    });
+    let Some(StatusState::Ready(status)) = panel.status() else {
+        return action;
+    };
+    if status.is_clean() {
+        ui.text("工作区干净").text_sm().muted().w_fill();
+        return action;
+    }
+    for (group, files) in [
+        (Group::Staged, &status.staged),
+        (Group::Unstaged, &status.unstaged),
+        (Group::Untracked, &status.untracked),
+    ] {
+        if files.is_empty() {
+            continue;
+        }
+        ui.text(group.label())
+            .text_sm()
+            .font_semibold()
+            .muted()
+            .w_fill();
+        for file in files {
+            let key = file.key(group);
+            let expanded = panel.is_expanded(&key);
+            let row = ui
+                .row()
+                .w_fill()
+                .items_center()
+                .gap(8)
+                .px(4)
+                .py(3)
+                .rounded(6)
+                .hover(|s| s.bg(t.muted.alpha(0.35)));
+            let (_, response) = row.children_with_response(|ui| {
+                ui.text(file.status.to_string())
+                    .mono()
+                    .text_sm()
+                    .text_color(status_color(file.status, t));
+                let path = file.display_path();
+                ui.text(&path)
+                    .text_sm()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(path.as_str());
+            });
+            if response.clicked() {
+                action.toggle = Some((group, file.clone()));
+            }
+            if !expanded {
+                continue;
+            }
+            if group == Group::Untracked {
+                ui.text("未跟踪文件").text_sm().muted().w_fill();
+                continue;
+            }
+            match panel.diff(&key) {
+                Some(DiffState::Ready(changes)) if changes.is_empty() => {
+                    ui.text("没有可显示的文本差异").text_sm().muted().w_fill();
+                }
+                Some(DiffState::Ready(changes)) => {
+                    for change in changes {
+                        change.show(ui);
+                    }
+                }
+                Some(DiffState::Error(error)) => {
+                    ui.text(error)
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(error.as_str());
+                }
+                None => {
+                    ui.text("正在读取差异…").text_sm().muted().w_fill();
+                }
+            }
+        }
+    }
+    action
+}
+
+
+#[derive(Default)]
+struct FilesPanelAction {
+    dir: Option<String>,
+    file: Option<String>,
+    reveal: Option<String>,
+    open: Option<String>,
+}
+
+fn files_panel_header(ui: &mut Ui<'_>, panel: &files::Panel, t: Theme) {
+    ui.row().w_fill().items_center().gap(6).children(|ui| {
+        ui.icon(Icon::FolderOpen).size(14).text_color(t.muted_foreground);
+        match panel.dir_state("") {
+            Some(DirState::Ready(_)) => {
+                let name = project_display_name(panel.cwd());
+                ui.text(name)
+                    .font_semibold()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(panel.cwd());
+            }
+            Some(DirState::Loading) | None => {
+                ui.text("正在读取目录…").text_sm().muted().w_fill();
+            }
+            Some(DirState::Error(error)) => {
+                ui.text(error)
+                    .text_sm()
+                    .muted()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(error.as_str());
+            }
+        }
+    });
+}
+
+fn files_tree(
+    ui: &mut Ui<'_>,
+    panel: &files::Panel,
+    rel: &str,
+    depth: usize,
+    action: &mut FilesPanelAction,
+    t: Theme,
+) {
+    let Some(state) = panel.dir_state(rel) else {
+        return;
+    };
+    match state {
+        DirState::Loading => {
+            ui.text("正在读取目录…")
+                .text_sm()
+                .muted()
+                .w_fill()
+                .ml(4. + depth as f32 * 14.);
+        }
+        DirState::Error(error) => {
+            ui.text(error)
+                .text_sm()
+                .muted()
+                .w_fill()
+                .truncate()
+                .tooltip(error.as_str())
+                .ml(4. + depth as f32 * 14.);
+        }
+        DirState::Ready(entries) => {
+            if entries.is_empty() {
+                ui.text(if rel.is_empty() { "目录为空" } else { "空目录" })
+                    .text_sm()
+                    .muted()
+                    .w_fill()
+                    .ml(4. + depth as f32 * 14.);
+                return;
+            }
+            for entry in entries {
+                files_entry(ui, panel, entry, depth, action, t);
+            }
+        }
+    }
+}
+
+fn files_entry(
+    ui: &mut Ui<'_>,
+    panel: &files::Panel,
+    entry: &Entry,
+    depth: usize,
+    action: &mut FilesPanelAction,
+    t: Theme,
+) {
+    let indent = 4. + depth as f32 * 14.;
+    if entry.is_dir {
+        let expanded = panel.is_expanded(&entry.rel);
+        let row = ui
+            .row()
+            .w_fill()
+            .items_center()
+            .gap(6)
+            .pl(indent)
+            .pr(4.)
+            .py(2.)
+            .rounded(6)
+            .hover(|s| s.bg(t.muted.alpha(0.35)));
+        let (_, response) = row.children_with_response(|ui| {
+            ui.icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight })
+                .size(14)
+                .text_color(t.muted_foreground);
+            ui.icon(if expanded { Icon::FolderOpen } else { Icon::Folder })
+                .size(14)
+                .text_color(t.muted_foreground);
+            ui.text(&entry.name)
+                .text_sm()
+                .w_fill()
+                .truncate()
+                .tooltip(entry.rel.as_str());
+        });
+        if response.clicked() {
+            action.dir = Some(entry.rel.clone());
+        }
+        if expanded {
+            files_tree(ui, panel, &entry.rel, depth + 1, action, t);
+        }
+    } else {
+        let selected = panel.selected() == Some(entry.rel.as_str());
+        let row = ui
+            .row()
+            .w_fill()
+            .items_center()
+            .gap(6)
+            .pl(indent)
+            .pr(4.)
+            .py(2.)
+            .rounded(6);
+        let row = if selected {
+            row.bg(t.accent.alpha(if t.is_dark() { 0.18 } else { 0.10 }))
+        } else {
+            row.hover(|s| s.bg(t.muted.alpha(0.35)))
+        };
+        let (_, response) = row.children_with_response(|ui| {
+            ui.icon(Icon::FileText)
+                .size(14)
+                .text_color(if selected { t.accent } else { t.muted_foreground });
+            ui.text(&entry.name)
+                .text_sm()
+                .w_fill()
+                .truncate()
+                .tooltip(entry.rel.as_str());
+            if ui
+                .button("在访达中显示")
+                .icon(Icon::FolderOpen)
+                .icon_only()
+                .tooltip("在访达中显示")
+                .aria_label("在访达中显示")
+                .small()
+                .ghost()
+                .clicked()
+            {
+                action.reveal = Some(entry.rel.clone());
+            }
+            if ui
+                .button("用默认应用打开")
+                .icon(Icon::ArrowUpRight)
+                .icon_only()
+                .tooltip("用默认应用打开")
+                .aria_label("用默认应用打开")
+                .small()
+                .ghost()
+                .clicked()
+            {
+                action.open = Some(entry.rel.clone());
+            }
+        });
+        if response.clicked() {
+            action.file = Some(entry.rel.clone());
+        }
     }
 }
 
