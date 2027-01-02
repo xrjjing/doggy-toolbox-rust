@@ -62,7 +62,7 @@ struct Expand {
     steps: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Metrics {
     input: Option<u64>,
     output: Option<u64>,
@@ -78,7 +78,7 @@ struct Metrics {
     cost: Option<f64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Change {
     path: String,
     start: usize,
@@ -87,7 +87,21 @@ struct Change {
     truncated: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+// Pi 压缩摘要只保留在本次运行内存里，按 UTF-8 字节截断，避免运行输出无限占内存。
+const COMPACTION_SUMMARY_MAX: usize = 16 * 1024;
+
+fn clip_compaction_summary(text: &str) -> String {
+    if text.len() <= COMPACTION_SUMMARY_MAX {
+        return text.to_owned();
+    }
+    let mut end = COMPACTION_SUMMARY_MAX;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Turn {
     question: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,6 +135,11 @@ struct Turn {
     ts: Option<i64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     project: String,
+    #[serde(default)]
+    compactions: u32,
+    // 仅本轮运行内存保留，不落库、不进备份与分支，重启后为空。
+    #[serde(skip)]
+    compaction_summary: String,
 }
 impl Turn {
     fn pending(question: String, session: &Session) -> Self {
@@ -153,8 +172,20 @@ impl Turn {
                 "thinking" if matches!(e.text.as_str(), "开始思考" | "思考结束") => self.thinking.push(e.text),
                 "session" => self.session = e.text,
                 "model" => self.model = e.text,
-                "step" => self.steps.push(e.text),
+                "step" => {
+                    if e.text == "上下文压缩完成" {
+                        self.compactions = self.compactions.saturating_add(1);
+                        self.compaction_summary.clear();
+                    }
+                    self.steps.push(e.text);
+                }
                 "summary" if !e.text.trim().is_empty() => self.summaries.push(e.text),
+                "compaction_summary" => {
+                    let text = e.text.trim();
+                    if !text.is_empty() {
+                        self.compaction_summary = clip_compaction_summary(text);
+                    }
+                }
                 "tool" if !e.text.trim().is_empty() => self.tools.push(e.text),
                 // 自动重试仍属同一轮，不能把上次失败的半截回答带入成功上下文。
                 "retry" => {
@@ -162,6 +193,7 @@ impl Turn {
                     self.summaries.clear();
                     self.usage.clear();
                     self.metrics = None;
+                    self.compaction_summary.clear();
                     self.steps.push(e.text);
                 }
                 "done" => {
@@ -188,6 +220,10 @@ impl Turn {
             }
         }
         false
+    }
+
+    pub(super) fn compactions(&self) -> u32 {
+        self.compactions
     }
 
     fn finish(&mut self, elapsed: Duration, stopping: bool) {
@@ -241,9 +277,25 @@ pub(super) struct NativeSession {
     pub cwd: String,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct QueuedMessage {
     text: String,
     images: Vec<pictures::Picture>,
+    #[serde(skip)]
+    next: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+// 移出队列后的撤销暂存，8 秒内可放回原位置。
+struct QueueUndo {
+    owner: usize,
+    index: usize,
+    message: QueuedMessage,
+    paused: bool,
+    deadline: Duration,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -255,13 +307,22 @@ struct Chat {
     session: Option<Session>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native: Option<NativeSession>,
-    // 只跟随本次打开的会话，不写入历史、备份或模型上下文。
-    #[serde(skip)]
+    // 按会话暂存的草稿；旧会话缺字段时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stash: Vec<String>,
+    // 未发送草稿与光标随会话落库，重启或切回会话时恢复；发送、清空或排队后清掉。
+    // `draft_caret == 0` 视为没记录过光标，恢复时沿用编辑器默认的末尾位置。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     draft: String,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    draft_caret: usize,
+    // 只存图片引用与问题文本；重启后由用户确认，不自动发送。
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     queue: std::collections::VecDeque<QueuedMessage>,
     #[serde(skip)]
     queue_paused: bool,
+    #[serde(skip)]
+    queue_restored: bool,
     #[serde(skip)]
     pictures: pictures::Pictures,
     // 仅本次打开的会话可手动授权，备份、重启和工具复核均不继承。
@@ -325,11 +386,48 @@ struct Flight {
     approval: Option<String>,
     // SDK 延迟读取图片，必须保留到停止或完成。
     _images: Vec<std::sync::Arc<tempfile::NamedTempFile>>,
+    // 实时思考摘录只服务当前轮的状态行，仅存内存：不写入 Turn 与数据库，也不拼进回答。
+    excerpt: String,
 }
 
 impl Flight {
     fn status(&self) -> &str {
         if self.stopping { "正在停止" } else if self.approval.is_some() { "等待你审批工具操作" } else { &self.phase }
+    }
+    // 状态行由消息区渲染，这里只给取值；状态机由 observe 的测试覆盖。
+    #[allow(dead_code)]
+    pub(super) fn excerpt(&self) -> Option<&str> {
+        (!self.excerpt.is_empty()).then_some(self.excerpt.as_str())
+    }
+}
+
+// 只按本次事件切换状态。思考摘录在正文、工具、重试与思考结束时清空，避免旧内容留在状态行。
+fn observe(phase: &mut String, excerpt: &mut String, kind: &str, text: &str) {
+    match kind {
+        "thinking_excerpt" => text.clone_into(excerpt),
+        "thinking" if text == "开始思考" => {
+            "思考中".clone_into(phase);
+            excerpt.clear();
+        }
+        "thinking" if text == "思考结束" => {
+            "思考结束，等待输出".clone_into(phase);
+            excerpt.clear();
+        }
+        "delta" => {
+            excerpt.clear();
+            if phase != "正在生成" {
+                "正在生成".clone_into(phase);
+            }
+        }
+        "retry" | "tool" => {
+            text.clone_into(phase);
+            excerpt.clear();
+        }
+        "step" if text == "正在压缩上下文" => text.clone_into(phase),
+        "step" if text == "已开始本轮请求" || text.starts_with("上下文压缩") => {
+            "等待模型响应".clone_into(phase);
+        }
+        _ => {}
     }
 }
 
@@ -345,71 +443,102 @@ pub(super) struct ChatHit {
     pub(super) archived: bool,
 }
 
-fn clean_snippet(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+// 换行归一化为空格（CR、LF、CRLF 都算一个空格），按字符流输出，避免复制整段长回答。
+fn clean_snippet(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
+    std::iter::from_fn(move || {
+        let ch = chars.next()?;
+        Some(match ch {
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                out.push(' ');
+                ' '
             }
-            '\n' => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
+            '\n' => ' ',
+            _ => ch,
+        })
+    })
 }
 
 fn head_snippet(text: &str) -> String {
-    let cleaned = clean_snippet(text.trim());
-    let chars: Vec<char> = cleaned.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-    let mut out: String = chars.iter().take(SNIPPET_HEAD).collect();
-    if chars.len() > SNIPPET_HEAD {
+    let mut chars = clean_snippet(text.trim());
+    let mut out: String = chars.by_ref().take(SNIPPET_HEAD).collect();
+    if chars.next().is_some() {
         out.push('…');
     }
     out
 }
 
 fn find_ci_span(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
-    if needle_lower.is_empty() {
+    if text.is_empty() || needle_lower.is_empty() {
         return None;
     }
-    let mut lowered = String::new();
-    let mut map = Vec::new();
-    for (index, ch) in text.chars().enumerate() {
-        for lower in ch.to_lowercase() {
-            lowered.push(lower);
-            map.push(index);
+    let width = needle_lower.chars().count();
+    // 短文本不可能命中时，先拒绝，避免为长词分配匹配表。
+    if clean_snippet(text)
+        .flat_map(char::to_lowercase)
+        .take(width)
+        .count()
+        < width
+    {
+        return None;
+    }
+    let needle: Vec<char> = needle_lower.chars().collect();
+    // KMP 失配表：长共同前缀也保持线性，不逐位回退重比。
+    let mut table = vec![0usize; width];
+    for i in 1..width {
+        let mut j = table[i - 1];
+        while j > 0 && needle[i] != needle[j] {
+            j = table[j - 1];
+        }
+        if needle[i] == needle[j] {
+            j += 1;
+        }
+        table[i] = j;
+    }
+    // 固定长度环只保留命中跨度的来源下标，不随扫描长度扩容。
+    let mut recent = vec![0; width];
+    let mut slot = 0;
+    let mut matched = 0;
+    let mut advance = |lower, index| {
+        recent[slot] = index;
+        slot = (slot + 1) % width;
+        while matched > 0 && needle[matched] != lower {
+            matched = table[matched - 1];
+        }
+        if needle[matched] == lower {
+            matched += 1;
+        }
+        (matched == width).then(|| (recent[slot], index + 1))
+    };
+    for (index, ch) in clean_snippet(text).enumerate() {
+        if ch.is_ascii() {
+            if let Some(span) = advance(ch.to_ascii_lowercase(), index) {
+                return Some(span);
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                if let Some(span) = advance(lower, index) {
+                    return Some(span);
+                }
+            }
         }
     }
-    let start_byte = lowered.find(needle_lower)?;
-    let start = lowered[..start_byte].chars().count();
-    let end = start + needle_lower.chars().count();
-    let orig_start = *map.get(start)?;
-    let orig_end = map.get(end.saturating_sub(1)).map_or(orig_start + 1, |index| index + 1);
-    Some((orig_start, orig_end))
+    None
 }
 
 fn around_snippet(text: &str, needle_lower: &str) -> Option<String> {
-    let cleaned = clean_snippet(text);
-    let chars: Vec<char> = cleaned.chars().collect();
-    let (start, end) = find_ci_span(&cleaned, needle_lower)?;
+    let (start, end) = find_ci_span(text, needle_lower)?;
     let from = start.saturating_sub(SNIPPET_CONTEXT);
-    let to = (end + SNIPPET_CONTEXT).min(chars.len());
+    let to = end + SNIPPET_CONTEXT;
     let mut out = String::new();
     if from > 0 {
         out.push('…');
     }
-    for ch in &chars[from..to] {
-        out.push(*ch);
-    }
-    if to < chars.len() {
+    let mut chars = clean_snippet(text).skip(from);
+    out.extend(chars.by_ref().take(to - from));
+    if chars.next().is_some() {
         out.push('…');
     }
     Some(out)
@@ -422,6 +551,7 @@ pub struct Assistant {
     history: Vec<Chat>,
     active: Option<usize>,
     run: Option<Flight>,
+    queue_undo: Option<QueueUndo>,
     #[cfg(test)]
     busy_override: bool,
     new_chat: Chat,
@@ -445,6 +575,10 @@ impl Assistant {
         let settings: Settings = store::get(db, "aiSettings")?;
         let mut history: Vec<Chat> = store::get(db, "aiChatSessions")?;
         for chat in &mut history {
+            if !chat.queue.is_empty() {
+                chat.queue_paused = true;
+                chat.queue_restored = true;
+            }
             let legacy = if chat.native.is_none() { chat.legacy_native() } else { None };
             if chat.session.is_none() {
                 chat.session = Some(settings.session(chat.turns.last()));
@@ -472,6 +606,14 @@ impl Assistant {
             self.run.is_some()
         }
     }
+    // 当前会话是否有一轮在运行；测试用 busy_override 模拟运行态界面。
+    fn running_here(&self) -> bool {
+        #[cfg(test)]
+        if self.busy_override {
+            return true;
+        }
+        self.run.as_ref().is_some_and(|r| Some(r.owner) == self.active)
+    }
     pub fn allowed(&self, module: &str) -> bool {
         self.settings.enabled
             && !self
@@ -480,24 +622,24 @@ impl Assistant {
                 .iter()
                 .any(|m| m == module || m == "chat")
     }
-    pub(super) fn search_chats(&self, query: &str) -> Vec<ChatHit> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
+    pub(super) fn search_chats(&self, terms: &[String]) -> Vec<ChatHit> {
+        if terms.is_empty() {
             return Vec::new();
         }
+        fn pick(best: &mut String, best_count: &mut usize, snippet: String, terms: &[String]) {
+            let lower = snippet.to_lowercase();
+            let count = terms.iter().filter(|term| lower.contains(term.as_str())).count();
+            if count >= *best_count {
+                *best = snippet;
+                *best_count = count;
+            }
+        }
+        let single = terms.len() == 1;
         let mut hits = Vec::new();
         for (index, chat) in self.history.iter().enumerate().rev() {
             let title = chat.label().to_owned();
-            let title_hit = title.to_lowercase().contains(&needle);
-            let turn_hit = chat.turns.iter().any(|turn| {
-                turn.question.to_lowercase().contains(&needle)
-                    || turn.answer.to_lowercase().contains(&needle)
-                    || turn.error.to_lowercase().contains(&needle)
-            });
-            if !title_hit && !turn_hit {
-                continue;
-            }
-            let snippet = if title_hit {
+            let title_lower = title.to_lowercase();
+            let head = || {
                 chat.turns
                     .iter()
                     .find_map(|turn| {
@@ -505,15 +647,71 @@ impl Assistant {
                         (!answer.is_empty()).then(|| head_snippet(answer))
                     })
                     .unwrap_or_default()
+            };
+            let snippet = if single {
+                let needle = &terms[0];
+                let title_hit = title_lower.contains(needle.as_str());
+                let matched = title_hit
+                    || chat.turns.iter().any(|turn| {
+                        turn.question.to_lowercase().contains(needle.as_str())
+                            || turn.answer.to_lowercase().contains(needle.as_str())
+                            || turn.error.to_lowercase().contains(needle.as_str())
+                    });
+                if !matched {
+                    continue;
+                }
+                if title_hit {
+                    head()
+                } else {
+                    chat.turns
+                        .iter()
+                        .find_map(|turn| {
+                            around_snippet(&turn.question, needle)
+                                .or_else(|| around_snippet(&turn.answer, needle))
+                                .or_else(|| around_snippet(&turn.error, needle))
+                        })
+                        .unwrap_or_default()
+                }
             } else {
-                chat.turns
-                    .iter()
-                    .find_map(|turn| {
-                        around_snippet(&turn.question, &needle)
-                            .or_else(|| around_snippet(&turn.answer, &needle))
-                            .or_else(|| around_snippet(&turn.error, &needle))
-                    })
-                    .unwrap_or_default()
+                let title_hits: Vec<bool> =
+                    terms.iter().map(|term| title_lower.contains(term.as_str())).collect();
+                let mut found = title_hits.clone();
+                if !found.iter().all(|hit| *hit) {
+                    'turns: for turn in &chat.turns {
+                        for text in [&turn.question, &turn.answer, &turn.error] {
+                            let lower = text.to_lowercase();
+                            for (slot, term) in found.iter_mut().zip(terms) {
+                                if !*slot && lower.contains(term.as_str()) {
+                                    *slot = true;
+                                }
+                            }
+                            if found.iter().all(|hit| *hit) {
+                                break 'turns;
+                            }
+                        }
+                    }
+                }
+                if !found.iter().all(|hit| *hit) {
+                    continue;
+                }
+                let mut best = String::new();
+                let mut best_count = 0;
+                if title_hits.iter().any(|hit| *hit) {
+                    pick(&mut best, &mut best_count, head(), terms);
+                }
+                for (term, title_hit) in terms.iter().zip(&title_hits) {
+                    if *title_hit {
+                        continue;
+                    }
+                    if let Some(snippet) = chat.turns.iter().find_map(|turn| {
+                        around_snippet(&turn.question, term)
+                            .or_else(|| around_snippet(&turn.answer, term))
+                            .or_else(|| around_snippet(&turn.error, term))
+                    }) {
+                        pick(&mut best, &mut best_count, snippet, terms);
+                    }
+                }
+                best
             };
             hits.push(ChatHit {
                 index,
@@ -626,12 +824,59 @@ impl Assistant {
         prompt.push_str(input);
         prompt
     }
+    fn branch_from(&mut self, db: &Connection, owner: usize, turn_index: usize) -> Result<(), String> {
+        if self.busy() {
+            return Err("请等待当前生成结束".into());
+        }
+        let source = self.history.get(owner).ok_or("会话不存在")?;
+        let prefix = source.turns.get(..=turn_index).ok_or("本轮不存在")?;
+        if !prefix.last().is_some_and(Turn::successful) {
+            return Err("只能从已完成的有效回答创建分支".into());
+        }
+        let mut turns = prefix.to_vec();
+        // 旧版导入用轮次的会话 ID 回推绑定，分支必须同时断开这条路径。
+        for turn in &mut turns {
+            turn.session.clear();
+            turn.compaction_summary.clear();
+        }
+        let branch = Chat {
+            title: format!("分支自：{}", source.label()),
+            turns,
+            session: source.session.clone(),
+            ..Chat::default()
+        };
+        let index = self.history.len();
+        self.history.push(branch);
+        if !self.save(db) {
+            self.history.pop();
+            return Err("分支保存失败".into());
+        }
+        self.select_chat(Some(index), false);
+        Ok(())
+    }
+
     fn save(&mut self, db: &Connection) -> bool {
         if let Err(e) = store::put(db, "aiChatSessions", &self.history) {
             self.notice = e;
             return false;
         }
+        // 整份 history 已落库：把防抖快照对齐当前会话，避免同一草稿再写一次。
+        // 删除会话修正 active 之前索引可能短暂越界，持久化不依赖它有效。
+        let owner = self.active;
+        let Self { history, composer, .. } = self;
+        match owner.and_then(|i| history.get(i).map(|chat| (i, chat))) {
+            Some((i, chat)) => composer.mark_saved(Some(i), &chat.draft, chat.draft_caret),
+            None => composer.mark_saved(None, "", 0),
+        }
         true
+    }
+    // 发送、排队或清空后立刻丢掉落库的草稿备份，退出或切回会话时不会把已处理的内容恢复成未发送。
+    fn drop_draft_backup(&mut self, db: &Connection) {
+        let chat = self.chat_mut();
+        chat.draft.clear();
+        chat.draft_caret = 0;
+        chat.pictures.items.clear();
+        self.save(db);
     }
     fn retry(&mut self, db: &Connection, index: usize) -> Result<(), String> {
         if self.busy() {
@@ -661,21 +906,14 @@ impl Assistant {
             if Some(flight.owner) != self.active || !self.allowed("chat") {
                 return Err("请先返回生成中的对话".into());
             }
-            let chat = self.chat_mut();
-            chat.queue.push_back(QueuedMessage {
-                text: std::mem::take(&mut chat.draft),
-                images: std::mem::take(&mut chat.pictures.items),
-            });
-            self.focus_input = true;
-            self.notice.clear();
+            self.enqueue(db)?;
             return Ok(());
         }
         let text = chat.draft.clone();
         let images = chat.pictures.items.clone();
         self.start(db, self.active, text, usize::MAX, images)?;
-        let chat = self.chat_mut();
-        chat.draft.clear();
-        chat.pictures.items.clear();
+        // 发送成功后立刻清掉落库草稿；否则半轮退出会把它恢复成未发送。
+        self.drop_draft_backup(db);
         if self.active.is_none() {
             let chat = self.chat_mut();
             chat.session = None;
@@ -686,14 +924,47 @@ impl Assistant {
         Ok(())
     }
 
+    fn enqueue(&mut self, db: &Connection) -> Result<(), String> {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let chat = self.chat_mut();
+        let mut images = chat.pictures.items.clone();
+        pictures::persist(&tx, &mut images).map_err(|e| format!("排队消息保存失败：{e}"))?;
+        let caret = std::mem::take(&mut chat.draft_caret);
+        chat.queue.push_back(QueuedMessage {
+            text: std::mem::take(&mut chat.draft),
+            images,
+            next: false,
+        });
+        // 图片与队列一起提交，落库失败时保留原草稿和临时附件。
+        if let Err(e) = store::put(&tx, "aiChatSessions", &self.history)
+            .and_then(|()| tx.commit().map_err(|e| e.to_string()))
+        {
+            let chat = self.chat_mut();
+            if let Some(item) = chat.queue.pop_back() {
+                chat.draft = item.text;
+            }
+            chat.draft_caret = caret;
+            return Err(format!("排队消息保存失败：{e}"));
+        }
+        self.chat_mut().pictures.items.clear();
+        let owner = self.active;
+        self.composer.mark_saved(owner, "", 0);
+        self.focus_input = true;
+        self.notice.clear();
+        Ok(())
+    }
+
     fn send_queued(&mut self, db: &Connection, owner: usize) {
-        let Some(item) = self.history[owner].queue.front() else { return };
+        let Some(item) = self.history[owner].queue.pop_front() else { return };
         let result = self.start(db, Some(owner), item.text.clone(), usize::MAX, item.images.clone());
         let chat = &mut self.history[owner];
-        chat.queue_paused = result.is_err();
-        match result {
-            Ok(()) => { chat.queue.pop_front(); }
-            Err(e) => self.notice = format!("排队消息未发送：{e}"),
+        if let Err(e) = result {
+            chat.queue.push_front(item);
+            chat.queue_paused = true;
+            self.notice = format!("排队消息未发送：{e}");
+        } else {
+            chat.queue_paused = false;
+            chat.queue_restored = false;
         }
     }
 
@@ -785,12 +1056,14 @@ impl Assistant {
             phase: "等待模型响应".into(),
             approval: None,
             _images: files,
+            excerpt: String::new(),
         });
         self.notice.clear();
         Ok(())
     }
     // 运行中禁止删除或并发发送，因此索引与末轮稳定；切页、切会话都不会改变写入目标。
     pub fn tick(&mut self, ui: &mut Ui<'_>, db: &Connection) {
+        self.files.poll_export(ui);
         let Some(flight) = self.run.as_mut() else {
             return;
         };
@@ -800,22 +1073,12 @@ impl Assistant {
                 break;
             };
             if let Ok(e) = &event {
-                // 只按本次事件切换，工具前已收到的正文不代表当前仍在输出。
-                match e.kind.as_str() {
-                    "approval" => {
-                        flight.approval = Some(e.text.clone());
-                        break;
-                    }
-                    "retry" | "tool" => flight.phase.clone_from(&e.text),
-                    "step" if e.text == "正在压缩上下文" => flight.phase.clone_from(&e.text),
-                    "step" if e.text == "已开始本轮请求" || e.text.starts_with("上下文压缩") => {
-                        "等待模型响应".clone_into(&mut flight.phase);
-                    }
-                    "thinking" if e.text == "开始思考" => "思考中".clone_into(&mut flight.phase),
-                    "thinking" if e.text == "思考结束" => "思考结束，等待输出".clone_into(&mut flight.phase),
-                    "delta" if flight.phase != "正在生成" => "正在生成".clone_into(&mut flight.phase),
-                    _ => {}
+                // 工具前已收到的正文不代表当前仍在输出，所以只按本次事件切换。
+                if e.kind == "approval" {
+                    flight.approval = Some(e.text.clone());
+                    break;
                 }
+                observe(&mut flight.phase, &mut flight.excerpt, &e.kind, &e.text);
             }
             if turn.consume(event) {
                 turn.finish(flight.started.elapsed(), flight.stopping);
@@ -1094,6 +1357,49 @@ mod tests {
         click_node_center(h, &node);
     }
 
+    fn open_find_bar(h: &mut Harness, replace: bool) {
+        let shortcut = if replace {
+            cpui::Shortcut::command('f').alt()
+        } else {
+            cpui::Shortcut::command('f')
+        };
+        h.ctx.input.push_shortcut(shortcut);
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.composer.editor_find_open(), "查找条未打开: {}", h.all_text());
+    }
+
+    fn find_input_node(h: &Harness) -> Option<Node> {
+        h.nodes()
+            .into_iter()
+            .find(|node| node.role() == Role::TextInput && node.label() == Some("查找"))
+    }
+
+    fn replace_input_node(h: &Harness) -> Option<Node> {
+        h.nodes()
+            .into_iter()
+            .find(|node| node.role() == Role::TextInput && node.label() == Some("替换为"))
+    }
+
+    fn selection_bounds(h: &Harness) -> (usize, usize) {
+        let selection = h.app.assistant.composer.editor_selection();
+        (selection.anchor, selection.caret)
+    }
+
+    fn press_key(h: &mut Harness, key: cpui::Key, shift: bool) {
+        h.ctx.input.shift = shift;
+        h.ctx.input.push_key(key);
+        h.frame();
+        h.frame();
+        h.ctx.input.shift = false;
+    }
+
+    // 直接读库里第一个会话，验证草稿备份的实际落库结果。
+    fn stored_chat(db: &Connection) -> serde_json::Value {
+        let chats = store::get::<serde_json::Value>(db, "aiChatSessions").unwrap();
+        chats.get(0).cloned().unwrap_or_default()
+    }
+
     #[test]
     fn composer_editor_types_hides_inactive_markup_and_undoes_typing() {
         let mut h = Harness::conversation(vec![]);
@@ -1265,6 +1571,266 @@ mod tests {
     }
 
     #[test]
+    fn composer_editor_find_counts_highlights_and_cycles_matches_with_enter() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("One two one ONE");
+        open_find_bar(&mut h, false);
+        let input = find_input_node(&h).expect("缺少查找输入框");
+        assert_eq!(input.value(), Some(""), "查找框初始应为空");
+        h.ctx.input.text.push_str("one");
+        h.frame();
+        h.frame();
+        assert_eq!(find_input_node(&h).unwrap().value(), Some("one"));
+        let text = h.all_text();
+        assert!(text.contains("1/3"), "查找命中计数应为 1/3\n{text}");
+        assert_eq!(selection_bounds(&h), (0, 3), "输入查找词后应选中首个命中");
+        assert_eq!(
+            editor_node(&h).value(),
+            Some("One two one ONE"),
+            "首命中所在行显示源码，其余行照常渲染"
+        );
+        h.ctx.input.push_key(cpui::Key::Enter);
+        h.frame();
+        h.frame();
+        assert!(h.all_text().contains("2/3"), "Enter 应跳到下一个命中\n{}", h.all_text());
+        assert_eq!(selection_bounds(&h), (8, 11));
+        h.ctx.input.push_key(cpui::Key::Enter);
+        h.frame();
+        h.frame();
+        assert!(h.all_text().contains("3/3"), "应到达最后一个命中\n{}", h.all_text());
+        assert_eq!(selection_bounds(&h), (12, 15));
+        h.ctx.input.push_key(cpui::Key::Enter);
+        h.frame();
+        h.frame();
+        assert!(h.all_text().contains("1/3"), "末尾 Enter 应循环回首个命中\n{}", h.all_text());
+        assert_eq!(selection_bounds(&h), (0, 3));
+        h.ctx.input.push_shortcut(cpui::Shortcut::new(cpui::Key::Enter).shift());
+        h.ctx.input.shift = true;
+        h.frame();
+        h.frame();
+        h.ctx.input.shift = false;
+        assert!(h.all_text().contains("3/3"), "首命中 Shift+Enter 应循环到末命中\n{}", h.all_text());
+        assert_eq!(selection_bounds(&h), (12, 15));
+        assert_eq!(h.app.assistant.chat().draft, "One two one ONE", "查找跳转不得改草稿");
+        h.ctx.input.push_key(cpui::Key::Escape);
+        h.frame();
+        h.frame();
+        assert!(!h.app.assistant.composer.editor_find_open(), "Esc 应关闭查找条");
+        assert!(h.app.assistant.composer.editor_focused(), "Esc 关闭查找条后应恢复编辑器焦点");
+        assert_eq!(h.app.assistant.chat().draft, "One two one ONE", "Esc 关闭查找条不得改草稿或触发停止");
+    }
+
+    #[test]
+    fn composer_editor_find_escape_closes_only_find_after_clicking_back_to_editor() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("One two one ONE");
+        open_find_bar(&mut h, false);
+        h.ctx.input.text.push_str("one");
+        h.frame();
+        h.frame();
+        assert!(find_input_node(&h).is_some(), "查找条应已打开");
+        assert!(h.all_text().contains("1/3"), "查找命中计数应为 1/3\n{}", h.all_text());
+        let editor = editor_node(&h);
+        click_node_center(&mut h, &editor);
+        assert!(h.app.assistant.composer.editor_focused(), "点击编辑区应把焦点从查找框移回编辑器");
+        press_key(&mut h, cpui::Key::Escape, false);
+        assert!(!h.app.assistant.composer.editor_find_open(), "查找条打开时在编辑区按 Esc 应只关闭查找条");
+        assert!(find_input_node(&h).is_none(), "Esc 后查找条应从界面消失");
+        assert!(h.app.assistant.composer.editor_focused(), "关闭查找条后应回到编辑器焦点");
+        assert_eq!(h.app.assistant.chat().draft, "One two one ONE", "Esc 关闭查找条不得改草稿");
+        assert!(h.app.assistant.run.is_none(), "Esc 关闭查找条不得开始生成");
+        assert!(h.app.assistant.chat().turns.is_empty(), "Esc 关闭查找条不得新增轮次");
+    }
+
+    #[test]
+    fn composer_editor_find_replace_current_and_all_undo_once() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("foo foo foo");
+        open_find_bar(&mut h, false);
+        h.ctx.input.text.push_str("foo");
+        h.frame();
+        h.frame();
+        assert!(h.all_text().contains("1/3"));
+        h.click("展开替换");
+        h.frame();
+        h.frame();
+        let replace = replace_input_node(&h).expect("缺少替换输入框");
+        click_node_center(&mut h, &replace);
+        h.frame();
+        h.ctx.input.text.push_str("bar");
+        h.frame();
+        h.frame();
+        assert_eq!(replace_input_node(&h).unwrap().value(), Some("bar"));
+        h.click("替换");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "bar foo foo", "替换当前命中只改第一处");
+        assert!(h.all_text().contains("1/2"), "替换后应重算命中计数\n{}", h.all_text());
+        assert_eq!(selection_bounds(&h), (4, 7), "替换后选区应移到下一个命中");
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "foo foo foo", "Cmd+Z 应撤销替换当前");
+        h.click("全部替换");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "bar bar bar", "全部替换应替换所有命中");
+        assert!(h.all_text().contains("无结果"), "全部替换后无剩余命中应显示无结果\n{}", h.all_text());
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "foo foo foo", "全部替换必须一次撤销恢复");
+        assert!(h.all_text().contains("1/3"), "撤销后应重算命中计数\n{}", h.all_text());
+    }
+
+    #[test]
+    fn composer_editor_ctrl_f_opens_find_only_when_editor_focused() {
+        let mut h = Harness::conversation(vec![]);
+        h.ctx.input.push_shortcut(cpui::Shortcut::new('f').ctrl());
+        h.frame();
+        h.frame();
+        assert!(
+            !h.app.assistant.composer.editor_find_open(),
+            "编辑器未聚焦时 Ctrl+F 不应打开查找条"
+        );
+        focus_editor(&mut h);
+        h.ctx.input.push_shortcut(cpui::Shortcut::new('f').ctrl());
+        h.frame();
+        h.frame();
+        assert!(
+            h.app.assistant.composer.editor_find_open(),
+            "编辑器聚焦时 Ctrl+F 应打开查找条"
+        );
+        assert!(find_input_node(&h).is_some(), "Ctrl+F 应显示查找输入框");
+    }
+
+    #[test]
+    fn composer_editor_find_no_results_warns_and_disables_replace() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("alpha beta");
+        open_find_bar(&mut h, true);
+        let replace_button = |h: &Harness| {
+            h.nodes()
+                .into_iter()
+                .find(|n| n.role() == Role::Button && n.label() == Some("替换"))
+                .expect("缺少替换按钮")
+        };
+        let all_button = |h: &Harness| {
+            h.nodes()
+                .into_iter()
+                .find(|n| n.role() == Role::Button && n.label() == Some("全部替换"))
+                .expect("缺少全部替换按钮")
+        };
+        assert!(replace_button(&h).is_disabled(), "空查找词时替换按钮应禁用");
+        assert!(all_button(&h).is_disabled(), "空查找词时全部替换按钮应禁用");
+        h.ctx.input.text.push_str("zzz");
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(text.contains("无结果"), "无命中应显示无结果\n{text}");
+        assert_eq!(replace_input_node(&h).unwrap().value(), Some(""));
+        // 有查找词但无命中时替换按钮禁用，点击不改变草稿。
+        assert!(replace_button(&h).is_disabled(), "无命中时替换按钮应禁用");
+        assert!(all_button(&h).is_disabled(), "无命中时全部替换按钮应禁用");
+        assert_eq!(h.app.assistant.chat().draft, "alpha beta");
+    }
+
+    #[test]
+    fn composer_editor_expands_tall_scrolls_and_still_sends() {
+        for (width, theme) in [
+            (422., Theme::light()),
+            (480., Theme::light()),
+            (480., Theme::dark()),
+            (842., Theme::light()),
+            (842., Theme::dark()),
+        ] {
+            let db = memory_db();
+            let mut h = Harness::new(Assistant::load(&db).unwrap(), db, false, width, theme);
+            h.target = Offscreen::new(width, 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            let draft = (0..40).map(|i| format!("第 {i} 行")).collect::<Vec<_>>().join("\n");
+            h.type_draft(&draft);
+            let collapsed = editor_node(&h).bounds().unwrap();
+            let collapsed_h = collapsed.y1 - collapsed.y0;
+            h.click("展开编辑");
+            h.frame();
+            h.frame();
+            assert!(h.app.assistant.composer.editor_expanded());
+            let expanded = editor_node(&h).bounds().unwrap();
+            let expanded_h = expanded.y1 - expanded.y0;
+            assert!(
+                expanded_h > collapsed_h * 2.5,
+                "宽度 {width}: 展开后编辑器高度应显著增大 collapsed={collapsed_h} expanded={expanded_h}"
+            );
+            assert!(expanded_h <= 900. * 0.72, "宽度 {width}: 展开高度不应超过窗口 72%: {expanded_h}");
+            h.assert_fits(width);
+            assert!(h.app.assistant.composer.editor_scroll_row() > 0, "长草稿展开后应能纵向滚动到光标");
+            // 展开状态下叠加查找与替换条也不能横向越界。
+            h.ctx.input.push_shortcut(cpui::Shortcut::command('f').alt());
+            h.frame();
+            h.frame();
+            h.ctx.input.text.push_str("第");
+            h.frame();
+            h.frame();
+            assert!(replace_input_node(&h).is_some(), "宽度 {width}: 查找替换条应仍可见");
+            h.assert_fits(width);
+            for label in ["添加图片", "清空输入", "选择模型", "发送", "关闭查找", "全部替换"] {
+                let node = h.nodes().into_iter().find(|node| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("宽度 {width}: 展开后缺少按钮 {label}"));
+                let bounds = node.bounds().unwrap();
+                assert!(
+                    bounds.x0 >= -1.5 && bounds.x1 <= width as f64 + 1.5,
+                    "宽度 {width}: {label} 越界 {bounds:?}"
+                );
+            }
+            // 发送按钮仍可用且不越界，展开状态下仍能提交草稿。
+            h.app.db.execute_batch("CREATE TEMP TRIGGER deny_send_expand BEFORE INSERT ON app_documents WHEN NEW.module_key='aiChatSessions' BEGIN SELECT RAISE(ABORT, '拒绝发送'); END;").unwrap();
+            h.click("发送");
+            h.frame();
+            h.frame();
+            assert!(h.app.assistant.notice.contains("拒绝发送"), "宽度 {width}: 展开时发送应提交草稿\n{}", h.all_text());
+            h.click("收起编辑");
+            h.frame();
+            h.frame();
+            assert!(!h.app.assistant.composer.editor_expanded());
+            let restored = editor_node(&h).bounds().unwrap();
+            assert!((restored.y1 - restored.y0 - collapsed_h).abs() < 1.0, "收起后应恢复 6 行高度");
+        }
+    }
+
+    #[test]
+    fn composer_editor_switch_chat_resets_find_and_expanded_state() {
+        let mut h = Harness::conversation(vec![
+            turn("问题一", "回答一", ""),
+        ]);
+        let second = Chat {
+            title: "会话二".into(),
+            turns: vec![turn("问题二", "回答二", "")],
+            draft: "second draft".into(),
+            ..Default::default()
+        };
+        h.app.assistant.history.push(second);
+        h.frame();
+        h.frame();
+        h.type_draft("first draft");
+        open_find_bar(&mut h, false);
+        h.ctx.input.text.push_str("draft");
+        h.frame();
+        h.frame();
+        h.click("展开编辑");
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.composer.editor_expanded());
+        assert!(h.app.assistant.composer.editor_find_open());
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        assert!(!h.app.assistant.composer.editor_find_open(), "切换会话应关闭查找条");
+        assert!(!h.app.assistant.composer.editor_expanded(), "切换会话应恢复默认高度");
+    }
+
+    #[test]
     fn composer_editor_renders_existing_markdown_without_duplicate_preview() {
         let draft = "## 小结\n\n- 完成 **缓存** 与 `预览`\n正文";
         let assistant = Assistant {
@@ -1293,6 +1859,547 @@ mod tests {
         h.click("清空输入");
         assert_eq!(h.app.assistant.chat().draft, "");
         assert!(!h.nodes().iter().any(|n| n.value().is_some_and(|v| v.contains("小结"))));
+    }
+
+    #[test]
+    fn composer_editor_input_history_recalls_last_50_and_restores_draft() {
+        let mut turns: Vec<Turn> = (1..=55).map(|i| turn(&format!("第{i}问"), "答", "")).collect();
+        turns.truncate(55);
+        let mut h = Harness::conversation(turns);
+        focus_editor(&mut h);
+        let key = |h: &mut Harness, key: cpui::Key| {
+            h.ctx.input.push_key(key);
+            h.frame();
+            h.frame();
+        };
+        key(&mut h, cpui::Key::Up);
+        assert_eq!(h.app.assistant.chat().draft, "第55问");
+        for _ in 0..49 {
+            key(&mut h, cpui::Key::Up);
+        }
+        assert_eq!(h.app.assistant.chat().draft, "第6问", "最多回翻最近 50 条");
+        key(&mut h, cpui::Key::Up);
+        assert_eq!(h.app.assistant.chat().draft, "第6问", "越过最旧一条保持不动");
+        key(&mut h, cpui::Key::Down);
+        assert_eq!(h.app.assistant.chat().draft, "第7问");
+        for _ in 0..49 {
+            key(&mut h, cpui::Key::Down);
+        }
+        assert_eq!(h.app.assistant.chat().draft, "", "越过最新一条恢复空草稿");
+
+        // 行内 ↑ 仍移光标；只有光标在偏移 0 才让给历史。
+        h.type_draft("草稿一行");
+        key(&mut h, cpui::Key::Up);
+        assert_eq!(h.app.assistant.chat().draft, "草稿一行", "行内 ↑ 不回溯历史");
+        key(&mut h, cpui::Key::Home);
+        assert_eq!(selection_bounds(&h), (0, 0));
+        key(&mut h, cpui::Key::Up);
+        assert_eq!(h.app.assistant.chat().draft, "第55问");
+        // 浏览中一旦输入就结束浏览，内容作为普通草稿保留。
+        h.ctx.input.text.push_str("改");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "改第55问");
+        key(&mut h, cpui::Key::Down);
+        assert_eq!(h.app.assistant.chat().draft, "改第55问", "编辑后不再回溯历史");
+    }
+
+    #[test]
+    fn composer_editor_auto_pairs_brackets_quotes_and_fullwidth_around_ime() {
+        let mut h = Harness::conversation(vec![]);
+        focus_editor(&mut h);
+        h.ctx.input.text.push_str("(");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "()");
+        assert_eq!(selection_bounds(&h), (1, 1));
+        h.ctx.input.text.push_str(")");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "()", "闭合键已匹配时只移光标");
+        assert_eq!(selection_bounds(&h), (2, 2));
+        h.ctx.input.text.push_str("「");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "()「」");
+        // 输入法预编辑期间不改草稿；提交全角括号后正常配对。
+        h.ctx.input.preedit = "xf".into();
+        h.ctx.input.preedit_cursor = Some((0, 1));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "()「」");
+        h.ctx.input.preedit.clear();
+        h.ctx.input.preedit_cursor = None;
+        h.ctx.input.text.push_str("【");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "()「【】」");
+        // 选中文本时用配对符号包围而不覆盖。
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        h.frame();
+        h.frame();
+        h.ctx.input.text.push_str("《");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "《()「【】」》");
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn composer_stash_stores_takes_swaps_and_persists_per_chat() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        h.type_draft("第一份草稿");
+        h.click("暂存草稿");
+        assert_eq!(h.app.assistant.chat().draft, "");
+        assert_eq!(h.app.assistant.chat().stash, vec!["第一份草稿".to_owned()]);
+        let stored = store::get::<serde_json::Value>(&h.app.db, "aiChatSessions").unwrap();
+        assert_eq!(stored[0]["stash"], serde_json::json!(["第一份草稿"]));
+        // 暂存后菜单保持打开，可直接取回。
+        assert!(h.nodes().iter().any(|n| n.label() == Some("取回暂存草稿 1")));
+        h.click("取回暂存草稿 1");
+        assert_eq!(h.app.assistant.chat().draft, "第一份草稿");
+        assert!(h.app.assistant.chat().stash.is_empty());
+        assert!(Assistant::load(&h.app.db).unwrap().history[0].stash.is_empty());
+
+        // 互换：暂存成空草稿后菜单打开，菜单开着时写入新草稿再点条目互换。
+        h.click("暂存草稿");
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "");
+        h.app.assistant.chat_mut().draft = "当前新草稿".into();
+        h.frame();
+        h.frame();
+        h.click("取回暂存草稿 1");
+        assert_eq!(h.app.assistant.chat().draft, "第一份草稿");
+        assert_eq!(h.app.assistant.chat().stash, vec!["当前新草稿".to_owned()]);
+
+        // 草稿为空时点击打开菜单，再点关闭。
+        h.app.assistant.chat_mut().draft.clear();
+        h.frame();
+        h.frame();
+        assert!(!h.nodes().iter().any(|n| n.label() == Some("取回暂存草稿 1")));
+        h.click("暂存草稿");
+        assert!(h.nodes().iter().any(|n| n.label() == Some("取回暂存草稿 1")));
+        h.click("暂存草稿");
+        assert!(!h.nodes().iter().any(|n| n.label() == Some("取回暂存草稿 1")));
+        // Alt+Shift+S 暂存当前草稿。
+        h.type_draft("快捷键草稿");
+        h.ctx.input.push_shortcut(cpui::Shortcut::new('s').alt().shift());
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "");
+        assert!(h.app.assistant.chat().stash.contains(&"快捷键草稿".to_owned()));
+        assert!(Assistant::load(&h.app.db).unwrap().history[0].stash.contains(&"快捷键草稿".to_owned()));
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn composer_stash_old_chat_without_field_loads_empty() {
+        let db = memory_db();
+        store::put(&db, "aiChatSessions", &serde_json::json!([
+            {"title":"旧会话","archived":false,"turns":[]}
+        ])).unwrap();
+        let loaded = Assistant::load(&db).unwrap();
+        assert!(loaded.history[0].stash.is_empty());
+        assert!(loaded.history[0].draft.is_empty(), "没有草稿字段的旧会话不应报错");
+    }
+
+    #[test]
+    fn composer_selection_chip_shows_selection_and_inserts_prompt_without_sending() {
+        let assistant = Assistant {
+            history: vec![Chat { title: "选区".into(), ..Default::default() }],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 842., Theme::light());
+        h.type_draft("开头预算核对结尾");
+        press_key(&mut h, cpui::Key::Home, false);
+        press_key(&mut h, cpui::Key::Right, true);
+        let (start, end) = selection_bounds(&h);
+        assert_eq!(start, 0, "选区应从行首开始");
+        let draft = h.app.assistant.chat().draft.clone();
+        let (picked, rest) = (draft[..end].to_owned(), draft[end..].to_owned());
+        let text = h.all_text();
+        assert!(text.contains(&format!("已选中 · “{picked}” · {} 字", picked.chars().count())), "{text}");
+        for label in ["润色", "改写", "翻译", "总结"] {
+            assert!(
+                h.nodes().iter().any(|node| node.role() == Role::Button && node.label() == Some(label)),
+                "缺少「{label}」按钮\n{text}"
+            );
+        }
+        h.assert_fits(842.);
+        h.click("润色");
+        let prompt = format!("润色下面这段文字，让表达更通顺准确，保持原意：\n\n> {picked}\n\n");
+        assert_eq!(
+            h.app.assistant.chat().draft,
+            format!("{picked}{prompt}{rest}"),
+            "提示词只插在光标处，原选区与选区外的文字都不变"
+        );
+        // 只改草稿：不发请求、不排队，选区收起后上下文条随之消失。
+        assert!(h.app.assistant.run.is_none());
+        assert!(h.app.assistant.chat().turns.is_empty());
+        assert!(h.app.assistant.chat().queue.is_empty());
+        assert!(!h.all_text().contains("已选中"));
+        // 插入进撤销记录，Cmd+Z 整段撤回。
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, draft, "Cmd+Z 应撤销这次插入");
+
+        // 窄栏下预览缩短，上下文条与四个按钮仍不越界。
+        let assistant = Assistant {
+            history: vec![Chat { title: "窄栏".into(), ..Default::default() }],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut narrow = Harness::new(assistant, memory_db(), false, 480., Theme::dark());
+        narrow.type_draft("窄栏里选中一段较长的中文草稿内容");
+        press_key(&mut narrow, cpui::Key::Home, true);
+        assert!(narrow.all_text().contains("已选中 · “"), "{}", narrow.all_text());
+        narrow.assert_fits(480.);
+    }
+
+    #[test]
+    fn composer_selection_chip_hides_when_selection_or_chat_changes() {
+        let assistant = Assistant {
+            history: vec![
+                Chat { title: "会话甲".into(), ..Default::default() },
+                Chat { title: "会话乙".into(), ..Default::default() },
+            ],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 842., Theme::light());
+        h.type_draft("甲乙丙丁");
+        press_key(&mut h, cpui::Key::Home, false);
+        press_key(&mut h, cpui::Key::Right, true);
+        let (start, end) = selection_bounds(&h);
+        assert_eq!(start, 0);
+        assert!(h.all_text().contains("已选中"));
+        // 选区清空后上下文条消失。
+        press_key(&mut h, cpui::Key::Right, false);
+        assert_eq!(selection_bounds(&h), (end, end));
+        assert!(!h.all_text().contains("已选中"));
+        // 切到别的会话不残留，切回后草稿与光标都回来。
+        press_key(&mut h, cpui::Key::Right, true);
+        let caret = selection_bounds(&h).1;
+        assert!(h.all_text().contains("已选中"));
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        assert!(!h.all_text().contains("已选中"), "{}", h.all_text());
+        assert_eq!(h.app.assistant.chat().draft, "");
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "甲乙丙丁");
+        assert_eq!(selection_bounds(&h), (caret, caret), "切回后恢复原来的光标位置");
+    }
+
+    #[test]
+    fn composer_draft_backup_debounces_then_restores_text_and_caret_after_reload() {
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("尚未发送的草稿");
+        press_key(&mut h, cpui::Key::Home, false);
+        press_key(&mut h, cpui::Key::Right, false);
+        let caret = selection_bounds(&h).1;
+        assert!(caret > 0 && caret < "尚未发送的草稿".len(), "光标应落在草稿中间");
+        // 每帧不写库；停手后才写一次。
+        assert!(stored_chat(&h.app.db).get("draft").is_none(), "防抖窗口内不应写库");
+        std::thread::sleep(Duration::from_millis(1600));
+        h.frame();
+        h.frame();
+        let stored = stored_chat(&h.app.db);
+        assert_eq!(stored["draft"], serde_json::json!("尚未发送的草稿"));
+        assert_eq!(stored["draft_caret"], serde_json::json!(caret));
+
+        // 重启：重新加载同一个库，草稿与光标原样回来，且不自动发送。
+        let loaded = Assistant::load(&h.app.db).unwrap();
+        assert_eq!(loaded.history[0].draft, "尚未发送的草稿");
+        let mut h = Harness::new(loaded, memory_db(), false, 842., Theme::light());
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.run.is_none());
+        assert!(h.app.assistant.chat().turns.is_empty());
+        assert!(h.app.assistant.chat().queue.is_empty());
+        assert_eq!(h.app.assistant.chat().draft, "尚未发送的草稿");
+        assert_eq!(selection_bounds(&h), (caret, caret));
+    }
+
+    #[test]
+    fn composer_send_and_clear_drop_the_persisted_draft() {
+        // 发送、排队与清空共用 drop_draft_backup；这里验证落库结果与清空按钮。
+        let mut h = Harness::conversation(vec![]);
+        {
+            let chat = h.app.assistant.chat_mut();
+            chat.draft = "半截草稿".into();
+            chat.draft_caret = 3;
+        }
+        assert!(h.app.assistant.save(&h.app.db));
+        assert_eq!(stored_chat(&h.app.db)["draft"], serde_json::json!("半截草稿"));
+        h.app.assistant.drop_draft_backup(&h.app.db);
+        assert!(stored_chat(&h.app.db).get("draft").is_none(), "发送后不能再留着草稿备份");
+        assert!(Assistant::load(&h.app.db).unwrap().history[0].draft.is_empty());
+
+        // 清空按钮同样立刻删掉备份，不等防抖。
+        h.type_draft("再写一段");
+        assert!(h.app.assistant.save(&h.app.db));
+        h.click("清空输入");
+        assert!(stored_chat(&h.app.db).get("draft").is_none());
+        assert!(stored_chat(&h.app.db).get("draft_caret").is_none());
+        assert_eq!(h.app.assistant.chat().draft_caret, 0);
+    }
+
+    #[test]
+    fn composer_backspace_clear_after_saved_draft_does_not_resurrect_on_reload() {
+        // 先让已有会话草稿经业务保存落库，再用全选与 Backspace 清空，而不是点清空按钮。
+        let mut h = Harness::conversation(vec![]);
+        h.type_draft("已落库的草稿");
+        assert!(h.app.assistant.save(&h.app.db));
+        assert_eq!(stored_chat(&h.app.db)["draft"], serde_json::json!("已落库的草稿"));
+
+        focus_editor(&mut h);
+        h.ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        h.frame();
+        h.frame();
+        press_key(&mut h, cpui::Key::Backspace, false);
+        assert_eq!(h.app.assistant.chat().draft, "", "全选 Backspace 应清空草稿");
+        assert_eq!(
+            stored_chat(&h.app.db)["draft"],
+            serde_json::json!("已落库的草稿"),
+            "键盘清空仍应走 1.5 秒防抖，不能立刻写库"
+        );
+
+        // 等过防抖后重新读库，已清空的草稿不能被旧备份复活。
+        std::thread::sleep(Duration::from_millis(1600));
+        h.frame();
+        h.frame();
+        let loaded = Assistant::load(&h.app.db).unwrap();
+        assert!(
+            loaded.history[0].draft.is_empty(),
+            "全选 Backspace 清空后重新加载不应复活旧草稿：{:?}",
+            loaded.history[0].draft
+        );
+    }
+
+    #[test]
+    fn composer_draft_backup_flushes_edited_chat_after_switching_within_debounce() {
+        let assistant = Assistant {
+            history: vec![
+                Chat { title: "会话甲".into(), ..Default::default() },
+                Chat { title: "会话乙".into(), ..Default::default() },
+            ],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 980., Theme::light());
+        h.type_draft("旧草稿");
+        assert!(h.app.assistant.save(&h.app.db));
+        assert_eq!(stored_chat(&h.app.db)["draft"], serde_json::json!("旧草稿"));
+
+        // 改成新内容后，在防抖窗口内点侧栏切到另一个已有会话。
+        h.type_draft("切走前的新草稿");
+        assert_eq!(stored_chat(&h.app.db)["draft"], serde_json::json!("旧草稿"), "防抖窗口内不应提前写库");
+        h.click("会话乙");
+        assert_eq!(h.app.assistant.active, Some(1), "点击侧栏行应切到会话乙");
+
+        // 切换后立刻重新加载，原会话的新内容应随整库保存保留，不依赖固定等待。
+        let loaded = Assistant::load(&h.app.db).unwrap();
+        assert_eq!(
+            loaded.history[0].draft, "切走前的新草稿",
+            "防抖期内切走也应保留原会话的新草稿"
+        );
+        assert!(loaded.history[1].draft.is_empty(), "会话乙不应拿到会话甲的草稿");
+    }
+
+    #[test]
+    fn save_succeeds_with_active_index_past_single_chat_history() {
+        let db = memory_db();
+        // 模拟删除会话后移除元素与修正 active 之间的中间态：只有一项且不实际删除任何会话。
+        let mut assistant = Assistant {
+            history: vec![Chat { title: "唯一会话".into(), ..Default::default() }],
+            active: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            assistant.save(&db),
+            "单项 history 且 active 越界时整库保存仍应成功：{}",
+            assistant.notice
+        );
+        let stored = store::get::<serde_json::Value>(&db, "aiChatSessions").unwrap();
+        assert_eq!(stored.as_array().map(Vec::len), Some(1));
+        assert_eq!(stored[0]["title"], serde_json::json!("唯一会话"));
+    }
+
+    #[test]
+    fn queue_cards_reorder_set_next_and_undo_removal_window() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        {
+            let chat = h.app.assistant.chat_mut();
+            for text in ["甲", "乙", "丙"] {
+                chat.queue.push_back(QueuedMessage { text: text.into(), images: vec![], next: false });
+            }
+            chat.queue_paused = true;
+        }
+        h.frame();
+        h.frame();
+        h.click("3 条排队");
+        h.assert_fits(480.);
+        let texts = |h: &Harness| -> Vec<String> {
+            h.app.assistant.chat().queue.iter().map(|m| m.text.clone()).collect()
+        };
+        assert_eq!(texts(&h), ["甲", "乙", "丙"]);
+        h.click("下移排队消息 1");
+        assert_eq!(texts(&h), ["乙", "甲", "丙"]);
+        h.click("上移排队消息 3");
+        assert_eq!(texts(&h), ["乙", "丙", "甲"]);
+        h.click("设为下一轮 3");
+        assert_eq!(texts(&h), ["甲", "乙", "丙"], "设为下一轮是排到队首");
+        assert!(h.app.assistant.chat().queue[0].next, "队首应标记为下一轮");
+        assert!(h.app.assistant.chat().queue.iter().skip(1).all(|m| !m.next));
+
+        h.click("移出排队消息 1");
+        assert_eq!(texts(&h), ["乙", "丙"]);
+        let undo = h.app.assistant.queue_undo.as_ref().unwrap();
+        assert!(undo.deadline >= Duration::from_secs(8), "撤销窗口至少 8 秒");
+        assert!(h.all_text().contains("已移出排队消息"), "移出后应显示撤销条");
+        h.click("撤销移出排队消息");
+        assert_eq!(texts(&h), ["甲", "乙", "丙"], "撤销恢复原位置");
+        assert!(h.app.assistant.queue_undo.is_none());
+        assert!(h.app.assistant.chat().queue_paused, "撤销恢复暂停状态");
+
+        // 过期后撤销条消失；菜单里的移出不再可撤销。
+        h.click("移出排队消息 1");
+        h.app.assistant.queue_undo.as_mut().unwrap().deadline = Duration::ZERO;
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.queue_undo.is_none());
+        assert!(!h.all_text().contains("已移出排队消息"));
+        assert_eq!(texts(&h), ["乙", "丙"]);
+
+        // 队列清空后仍能在窗口内撤销。
+        h.click("移出排队消息 1");
+        h.click("移出排队消息 1");
+        assert!(h.app.assistant.chat().queue.is_empty());
+        assert!(h.all_text().contains("已移出排队消息"));
+        h.click("撤销移出排队消息");
+        assert_eq!(texts(&h), ["丙"]);
+    }
+
+    #[test]
+    fn context_usage_popover_shows_last_turn_breakdown() {
+        let mut t = turn("问题", "回答", "");
+        t.metrics = Some(Metrics {
+            input: Some(1000),
+            output: Some(200),
+            cache_read: Some(400),
+            cache_write: Some(50),
+            context_used: Some(6000),
+            context_limit: Some(8000),
+            mcp: 1,
+            requests: None,
+            cost: None,
+        });
+        let mut h = Harness::conversation(vec![t]);
+        assert!(h.nodes().iter().any(|n| n.role() == Role::Button && n.label() == Some("上下文占用")));
+        h.click("上下文占用");
+        let text = h.all_text();
+        for expected in [
+            "6000 / 8000",
+            "75%",
+            "最近一轮",
+            "输入",
+            "1000",
+            "输出",
+            "200",
+            "缓存读",
+            "400",
+            "缓存写",
+            "50",
+            "缓存命中率",
+            "40.0%",
+            "仅统计当前会话上下文",
+        ] {
+            assert!(text.contains(expected), "上下文浮层缺少 {expected:?}: {text}");
+        }
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn running_model_picker_applies_next_round_and_rolls_back_on_save_failure() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        h.app.assistant.chat_mut().session = Some(Session {
+            cwd: "/tmp".into(),
+            provider: "pi".into(),
+            model: "pi/base".into(),
+            effort: String::new(),
+        });
+        h.app.assistant.picker.presence.set_installed(&["pi", "claude", "codex"]);
+        h.app.assistant.picker.set_models(vec!["pi/base".into(), "pi/next".into()]);
+        h.app.assistant.busy_override = true;
+        h.frame();
+        h.frame();
+        assert!(h.nodes().iter().any(|n| n.label() == Some("选择模型")), "运行中不应隐藏模型选择器");
+        let picker = h.nodes().into_iter().find(|n| n.label() == Some("选择模型")).unwrap();
+        assert!(
+            picker.description().unwrap_or_default().contains("下一轮生效"),
+            "运行中模型按钮应提示下一轮生效: {:?}",
+            picker.description()
+        );
+        h.click("选择模型");
+        assert!(h.all_text().contains("运行中修改下一轮生效"));
+        h.type_value("pi/next", |n| n.value() == Some("pi/base"));
+        h.click("高");
+        h.click("应用模型");
+        let session = h.app.assistant.session();
+        assert_eq!((session.model.as_str(), session.effort.as_str()), ("pi/next", "high"));
+        let saved = Assistant::load(&h.app.db).unwrap().history[0].session.clone().unwrap();
+        assert_eq!((saved.model.as_str(), saved.effort.as_str()), ("pi/next", "high"));
+        assert!(h.nodes().iter().find(|n| n.label() == Some("选择模型")).unwrap()
+            .description().unwrap_or_default().contains("pi/next · high · 下一轮生效"));
+
+        // 写库失败时回滚并显示原因。
+        h.app.db.execute_batch("PRAGMA query_only=ON").unwrap();
+        h.click("选择模型");
+        h.type_value("pi/rollback", |n| n.value() == Some("pi/next"));
+        h.click("应用模型");
+        h.app.db.execute_batch("PRAGMA query_only=OFF").unwrap();
+        let session = h.app.assistant.session();
+        assert_eq!(session.model, "pi/next", "保存失败应回滚模型选择");
+        assert!(!h.app.assistant.notice.is_empty(), "保存失败应显示原因");
+        h.app.assistant.busy_override = false;
+        h.assert_fits(480.);
+    }
+
+    #[test]
+    fn model_picker_filters_non_chat_models_but_allows_manual_entry() {
+        let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
+        h.app.assistant.chat_mut().session = Some(Session {
+            cwd: "/tmp".into(),
+            provider: "pi".into(),
+            model: "openai/gpt-5".into(),
+            effort: String::new(),
+        });
+        h.app.assistant.picker.presence.set_installed(&["pi"]);
+        h.app.assistant.picker.set_models(vec![
+            "openai/gpt-5".into(),
+            "openai/text-embedding-3-small".into(),
+            "openai/gpt-image-1".into(),
+            "openai/tts-1".into(),
+            "cohere/rerank-v3".into(),
+        ]);
+        h.frame();
+        h.frame();
+        h.click("选择模型");
+        let text = h.all_text();
+        assert!(text.contains("openai/gpt-5"));
+        for hidden in ["embedding", "gpt-image-1", "tts-1", "rerank-v3"] {
+            assert!(!text.contains(hidden), "非对话模型 {hidden} 不应出现在候选: {text}");
+        }
+        h.type_value("my-custom-embed", |n| n.label() == Some("模型标识"));
+        h.click("应用模型");
+        assert_eq!(h.app.assistant.session().model, "my-custom-embed", "仍可手动填写模型");
     }
 
     #[test]
@@ -1369,6 +2476,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "离屏生成 phase11 选区上下文条与草稿恢复截图"]
+    fn composer_phase11_selection_and_draft_snapshots() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase11");
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = "预算核对：本月出差与采购合计超出预算 8%，建议先压掉非紧急采购。\n第二行说明。";
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let assistant = Assistant {
+                history: vec![Chat {
+                    title: "选区验收".into(),
+                    turns: vec![turn("问题", "回答", "")],
+                    draft: draft.into(),
+                    ..Default::default()
+                }],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            focus_editor(&mut h);
+            // 光标停在末行，先回到第一行行首。
+            press_key(&mut h, cpui::Key::Home, false);
+            press_key(&mut h, cpui::Key::Up, false);
+            press_key(&mut h, cpui::Key::Home, false);
+            // 选中第一整行，上下文条会压成单行并把预览截断成「前 24 字…」。
+            press_key(&mut h, cpui::Key::End, true);
+            let (start, end) = selection_bounds(&h);
+            assert_eq!(start, 0, "选区应从行首开始");
+            assert!(end > 24, "选区应超过 24 字：{end}");
+            let text = h.all_text();
+            assert!(text.contains("已选中 · “"), "{text}");
+            for label in ["润色", "改写", "翻译", "总结"] {
+                assert!(text.contains(label), "缺少「{label}」\n{text}");
+            }
+            h.assert_fits(842.);
+            h.snapshot(&dir.join(format!("selection-chip-{name}.png")));
+        }
+        // 草稿恢复：从库里读回上次未发送的草稿与光标，进入会话即显示在编辑区。
+        let db = memory_db();
+        store::put(&db, "aiChatSessions", &vec![Chat {
+            title: "草稿恢复".into(),
+            turns: vec![turn("问题", "回答", "")],
+            draft: "上次没发出去的草稿：先核对预算再提交。".into(),
+            draft_caret: 6,
+            ..Default::default()
+        }]).unwrap();
+        let loaded = Assistant::load(&db).unwrap();
+        assert_eq!(loaded.history[0].draft, "上次没发出去的草稿：先核对预算再提交。");
+        let mut h = Harness::new(loaded, db, false, 842., Theme::light());
+        h.target = Offscreen::new(842., 900., 1.).unwrap();
+        // 重启后进入会话，草稿与光标一起回来。
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.chat().draft, "上次没发出去的草稿：先核对预算再提交。");
+        assert_eq!(selection_bounds(&h), (6, 6));
+        assert!(h.all_text().contains("上次没发出去的草稿"), "{}", h.all_text());
+        h.snapshot(&dir.join("draft-restore.png"));
+    }
+
+    #[test]
     #[ignore = "离屏生成 phase6 表格截图"]
     fn editor_phase6_table_snapshots() {
         let draft = "| 项目 | 状态 | 负责人 |\n| :--- | :---: | ---: |\n| 构建 | 通过 | 小林 |\n\n| 超宽一 | 超宽二 | 超宽三 | 超宽四 | 超宽五 | 超宽六 | 超宽七 | 超宽八 | 超宽九 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 内容一 | 内容二 | 内容三 | 内容四 | 内容五 | 内容六 | 内容七 | 内容八 | 内容九 |";
@@ -1395,6 +2564,97 @@ mod tests {
             assert!(value.contains("构建 通过 小林"), "{name}: 缺少三列表格数据行: {value}");
             assert!(value.contains("| 超宽一 |"), "{name}: 超宽表格应退回源码显示: {value}");
             h.snapshot(&dir.join(format!("editor-table-{name}.png")));
+        }
+    }
+
+    #[test]
+    #[ignore = "离屏生成 phase7 查找替换截图"]
+    fn editor_phase7_find_replace_snapshots() {
+        let draft = "# 发布检查\n预算与 **预算** 核对\n第二行 预算 与 预算\n- 列表项 预算";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase7");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let assistant = Assistant {
+                history: vec![Chat {
+                    title: "查找替换验收".into(),
+                    turns: vec![turn("问题", "回答", "")],
+                    draft: draft.into(),
+                    ..Default::default()
+                }],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            h.ctx.input.push_shortcut(cpui::Shortcut::command('f').alt());
+            h.frame();
+            h.frame();
+            h.ctx.input.text.push_str("预算");
+            h.frame();
+            h.frame();
+            let replace = replace_input_node(&h).expect("缺少替换输入框");
+            click_node_center(&mut h, &replace);
+            h.frame();
+            h.ctx.input.text.push_str("结算");
+            h.frame();
+            h.frame();
+            assert_eq!(replace_input_node(&h).unwrap().value(), Some("结算"));
+            let text = h.all_text();
+            assert!(text.contains("1/5"), "{name}: 查找命中计数应为 1/5\n{text}");
+            assert_eq!(selection_bounds(&h), (15, 21));
+            h.assert_fits(842.);
+            h.snapshot(&dir.join(format!("find-replace-{name}.png")));
+        }
+    }
+
+    #[test]
+    #[ignore = "离屏生成 phase7 展开编辑截图"]
+    fn editor_phase7_expanded_snapshots() {
+        let mut draft = String::from(
+            "# 发布检查\n\n第一段 **加粗** 与 `行内代码` [链接](https://example.com)\n- 列表项一\n- 列表项二\n> 引用说明\n",
+        );
+        for i in 0..30 {
+            draft.push_str(&format!("第 {i} 行正文，展开编辑区按窗口高度显示并随光标滚动。\n"));
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase7");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let assistant = Assistant {
+                history: vec![Chat {
+                    title: "展开编辑验收".into(),
+                    turns: vec![turn("问题", "回答", "")],
+                    draft: draft.clone(),
+                    ..Default::default()
+                }],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            h.click("展开编辑");
+            h.frame();
+            h.frame();
+            assert!(h.app.assistant.composer.editor_expanded());
+            let rect = editor_node(&h).bounds().unwrap();
+            let point = ((rect.x0 + 4.) as f32, (rect.y0 + 12.) as f32);
+            h.ctx.input.pointer = Some(point);
+            h.frame();
+            h.ctx.input.pressed = true;
+            h.frame();
+            h.ctx.input.pressed = false;
+            h.ctx.input.released = true;
+            h.frame();
+            h.ctx.input.released = false;
+            h.ctx.input.pointer = None;
+            h.frame();
+            h.frame();
+            assert!(h.app.assistant.composer.editor_expanded());
+            h.assert_fits(842.);
+            h.snapshot(&dir.join(format!("expanded-editor-{name}.png")));
         }
     }
 
@@ -1774,6 +3034,439 @@ mod tests {
         }
     }
 
+    fn query_terms(query: &str) -> Vec<String> {
+        query.split_whitespace().map(str::to_lowercase).collect()
+    }
+
+    fn event(kind: &str, text: &str) -> runtime::Event {
+        runtime::Event { kind: kind.into(), text: text.into() }
+    }
+
+    #[test]
+    fn branch_from_copies_only_prefix_and_clears_native_binding() {
+        let mut first = turn("第一问", "第一答", "");
+        first.session = "native-id".into();
+        let db = memory_db();
+        let mut assistant = Assistant {
+            history: vec![Chat {
+                title: "原会话".into(),
+                session: Some(Session { cwd: "/tmp/demo".into(), provider: "pi".into(), model: "m".into(), effort: String::new() }),
+                native: Some(NativeSession { provider: "pi".into(), session: "native-id".into(), cwd: "/tmp/demo".into() }),
+                turns: vec![first, turn("第二问", "第二答", "")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assistant.branch_from(&db, 0, 0).unwrap();
+        let branch = &assistant.history[1];
+        assert_eq!(branch.title, "分支自：原会话");
+        assert_eq!(branch.turns.len(), 1);
+        assert_eq!(branch.turns[0].question, "第一问");
+        assert!(branch.native_session().is_none());
+        assert_eq!(assistant.history[0].turns[0].session, "native-id");
+        let reloaded = Assistant::load(&db).unwrap();
+        assert!(reloaded.history[1].native_session().is_none());
+        assert_eq!(branch.session.as_ref().unwrap().cwd, "/tmp/demo");
+        assert_eq!(assistant.active, Some(1));
+    }
+
+    #[test]
+    fn branch_from_message_action_creates_and_selects_new_conversation() {
+        let mut h = Harness::conversation(vec![turn("原问题", "原回答", "")]);
+        h.frame();
+        let text = h.all_text();
+        assert!(text.contains("从第 1 轮创建新对话"), "分支操作未显示：\n{text}");
+        h.click("从第 1 轮创建新对话");
+        assert_eq!(h.app.assistant.history.len(), 2);
+        assert_eq!(h.app.assistant.active, Some(1));
+        assert_eq!(h.app.assistant.history[1].turns[0].question, "原问题");
+    }
+
+    #[test]
+    fn enqueue_preserves_draft_on_sqlite_write_failure_and_restores_queue_after_retry() {
+        let db = memory_db();
+        let picture = pictures::fixture_picture();
+        let expected = std::fs::read(pictures::files(&db, std::slice::from_ref(&picture), "问题").unwrap()[0].path()).unwrap();
+        let mut assistant = Assistant {
+            history: vec![Chat { draft: "未发送问题".into(), draft_caret: 3, ..Default::default() }],
+            active: Some(0),
+            ..Default::default()
+        };
+        assistant.chat_mut().pictures.items.push(picture);
+        db.pragma_update(None, "query_only", true).unwrap();
+        assert!(assistant.enqueue(&db).unwrap_err().contains("排队消息保存失败"));
+        assert_eq!(assistant.chat().draft, "未发送问题");
+        assert_eq!(assistant.chat().draft_caret, 3);
+        assert_eq!(assistant.chat().pictures.items.len(), 1);
+        assert!(assistant.chat().queue.is_empty());
+        db.pragma_update(None, "query_only", false).unwrap();
+        assistant.enqueue(&db).unwrap();
+        assert!(assistant.chat().pictures.empty());
+        let reloaded = Assistant::load(&db).unwrap();
+        assert_eq!(reloaded.history[0].queue[0].text, "未发送问题");
+        assert!(reloaded.history[0].queue_paused && reloaded.history[0].draft.is_empty());
+        let actual = std::fs::read(
+            pictures::files(&db, &reloaded.history[0].queue[0].images, "问题").unwrap()[0].path(),
+        ).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn persisted_queue_restores_paused_for_explicit_confirmation() {
+        let db = memory_db();
+        store::put(&db, "aiChatSessions", &vec![Chat {
+            title: "会话甲".into(),
+            queue: std::collections::VecDeque::from([QueuedMessage {
+                text: "未发送问题".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }]).unwrap();
+        let mut assistant = Assistant::load(&db).unwrap();
+        let chat = &assistant.history[0];
+        assert_eq!(chat.queue.len(), 1);
+        assert!(chat.queue_paused && chat.queue_restored);
+        assistant.active = Some(0);
+        let harness = Harness::new(assistant, db, false, 480., Theme::light());
+        let text = harness.all_text();
+        assert!(text.contains("上次未发送") && text.contains("确认发送"), "{text}");
+    }
+
+    #[test]
+    fn long_question_collapses_and_expands_without_losing_original_text() {
+        let question = format!("{}尾点", "问".repeat(1024));
+        let mut h = Harness::conversation(vec![turn(&question, "回答", "")]);
+        let collapsed = h.all_text();
+        assert!(collapsed.contains("展开完整问题"));
+        assert!(!collapsed.contains("尾点"), "默认折叠时不应暴露尾部：{collapsed}");
+        h.click("展开完整问题");
+        let expanded = h.all_text();
+        assert!(expanded.contains("尾点"), "展开后应显示完整原文");
+        h.click("收起问题");
+        assert!(!h.all_text().contains("尾点"));
+    }
+
+    #[test]
+    fn compaction_markers_are_numbered_in_message_history() {
+        let mut turn = turn("问题", "回答", "");
+        turn.compactions = 2;
+        let h = Harness::conversation(vec![turn]);
+        let text = h.all_text();
+        assert!(text.contains("上下文已压缩 · 第 1 次"), "{text}");
+        assert!(text.contains("上下文已压缩 · 第 2 次"), "{text}");
+    }
+
+    #[test]
+    fn completed_compaction_is_counted_but_failed_attempt_is_not() {
+        let mut turn = Turn::default();
+        turn.consume(Ok(event("step", "正在压缩上下文")));
+        turn.consume(Ok(event("step", "上下文压缩未完成")));
+        assert_eq!(turn.compactions(), 0);
+        turn.consume(Ok(event("step", "上下文压缩完成")));
+        assert_eq!(turn.compactions(), 1);
+    }
+
+    #[test]
+    fn compaction_summary_expands_from_event_and_stays_out_of_history() {
+        let mut t = turn("问题", "回答", "");
+        assert!(!t.consume(Ok(event("step", "上下文压缩完成"))));
+        assert!(!t.consume(Ok(event("compaction_summary", "## 压缩摘要\n**保留** 要点"))));
+        let mut h = Harness::conversation(vec![t]);
+        let collapsed = h.all_text();
+        assert!(collapsed.contains("上下文已压缩 · 第 1 次"), "{collapsed}");
+        assert!(
+            collapsed.contains("查看压缩摘要"),
+            "有摘要时应提供展开入口：{collapsed}"
+        );
+        assert!(
+            !collapsed.contains("保留"),
+            "摘要默认收起时不应占正文：{collapsed}"
+        );
+        h.click("查看压缩摘要");
+        let expanded = h.all_text();
+        assert!(
+            expanded.contains("压缩摘要") && expanded.contains("保留"),
+            "展开后应显示摘要：{expanded}"
+        );
+        assert!(
+            !expanded.contains("**"),
+            "摘要按普通 Markdown 渲染：{expanded}"
+        );
+        h.click("收起压缩摘要");
+        assert!(!h.all_text().contains("保留"));
+        // 缺摘要时只保留分隔线，不出现空的展开入口。
+        let mut plain = turn("问题二", "回答二", "");
+        assert!(!plain.consume(Ok(event("step", "上下文压缩完成"))));
+        let plain_view = Harness::conversation(vec![plain]);
+        let text = plain_view.all_text();
+        assert!(
+            text.contains("上下文已压缩 · 第 1 次") && !text.contains("查看压缩摘要"),
+            "{text}"
+        );
+        // 序列化字段缺席，反序列化为空。
+        let json = serde_json::to_string(&h.app.assistant.history[0].turns[0]).unwrap();
+        assert!(
+            !json.contains("compaction_summary") && !json.contains("保留"),
+            "{json}"
+        );
+        let mut restored: Turn = serde_json::from_str(&json).unwrap();
+        assert!(restored.consume(Ok(event("done", ""))));
+        let restored_view = Harness::conversation(vec![restored]);
+        let restored_text = restored_view.all_text();
+        assert!(
+            restored_text.contains("上下文已压缩 · 第 1 次")
+                && !restored_text.contains("查看压缩摘要"),
+            "反序列化后摘要应为空：{restored_text}"
+        );
+        // 历史不落库，提示词与导出文本也不带摘要。
+        assert!(h.app.assistant.save(&h.app.db));
+        let stored = stored_chat(&h.app.db);
+        assert!(
+            stored["turns"][0].get("compaction_summary").is_none(),
+            "摘要字段不能进入 aiChatSessions：{stored}"
+        );
+        assert!(
+            !stored.to_string().contains("保留"),
+            "aiChatSessions 不应保存摘要正文：{stored}"
+        );
+        let prompt = h.app.assistant.prompt("继续", 1);
+        assert!(
+            prompt.contains("回答") && !prompt.contains("保留"),
+            "{prompt}"
+        );
+        assert!(!h.app.assistant.history[0].markdown().contains("保留"));
+        h.app.assistant = Assistant::load(&h.app.db).unwrap();
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        let reloaded = h.all_text();
+        assert!(
+            reloaded.contains("上下文已压缩 · 第 1 次") && !reloaded.contains("查看压缩摘要"),
+            "重启还原记录不应有摘要：{reloaded}"
+        );
+    }
+
+    #[test]
+    fn compaction_without_new_summary_drops_previous_summary() {
+        let mut t = turn("问题", "回答", "");
+        assert!(!t.consume(Ok(event("step", "上下文压缩完成"))));
+        assert!(!t.consume(Ok(event("compaction_summary", "旧摘要"))));
+        assert!(!t.consume(Ok(event("step", "上下文压缩完成"))));
+        let h = Harness::conversation(vec![t]);
+        let text = h.all_text();
+        assert!(text.contains("上下文已压缩 · 第 2 次"), "{text}");
+        assert!(
+            !text.contains("查看压缩摘要") && !text.contains("旧摘要"),
+            "无新摘要时不能挂上旧摘要：{text}"
+        );
+    }
+
+    #[test]
+    fn compaction_summary_stays_visible_after_finish_and_stop() {
+        let mut finished = turn("问一", "", "");
+        for (kind, text) in [
+            ("step", "上下文压缩完成"),
+            ("compaction_summary", "完成后保留摘要"),
+            ("delta", "答一"),
+        ] {
+            assert!(!finished.consume(Ok(event(kind, text))));
+        }
+        assert!(finished.consume(Ok(event("done", ""))));
+        let mut stopped = turn("问二", "", "");
+        for (kind, text) in [
+            ("step", "上下文压缩完成"),
+            ("compaction_summary", "停止后保留摘要"),
+            ("delta", "部分"),
+        ] {
+            assert!(!stopped.consume(Ok(event(kind, text))));
+        }
+        assert!(stopped.consume(Err("请求已取消".into())));
+        stopped.finish(Duration::from_millis(120), true);
+        assert_eq!(stopped.error, "已停止生成");
+        let mut h = Harness::conversation(vec![finished, stopped]);
+        h.click_nth("查看压缩摘要", 0);
+        assert!(h.all_text().contains("完成后保留摘要"), "{}", h.all_text());
+        h.click_nth("查看压缩摘要", 0);
+        assert!(h.all_text().contains("停止后保留摘要"), "{}", h.all_text());
+    }
+
+    #[test]
+    fn compaction_summary_clears_on_retry_and_branch_copy_drops_it() {
+        let mut retried = turn("重试问", "回答", "");
+        for (kind, text) in [
+            ("step", "上下文压缩完成"),
+            ("compaction_summary", "未确认摘要"),
+            ("retry", "自动重试 1/2"),
+        ] {
+            assert!(!retried.consume(Ok(event(kind, text))));
+        }
+        let h = Harness::conversation(vec![retried]);
+        let text = h.all_text();
+        assert!(text.contains("上下文已压缩 · 第 1 次"), "{text}");
+        assert!(
+            !text.contains("查看压缩摘要") && !text.contains("未确认摘要"),
+            "retry 应清除未确认摘要：{text}"
+        );
+        let db = memory_db();
+        let mut source = turn("原问", "原答", "");
+        assert!(!source.consume(Ok(event("step", "上下文压缩完成"))));
+        assert!(!source.consume(Ok(event("compaction_summary", "源会话摘要"))));
+        let assistant = Assistant {
+            history: vec![Chat {
+                title: "原会话".into(),
+                turns: vec![source],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, db, false, 480., Theme::dark());
+        h.app.assistant.branch_from(&h.app.db, 0, 0).unwrap();
+        h.frame();
+        h.frame();
+        let branch_text = h.all_text();
+        assert!(
+            !branch_text.contains("查看压缩摘要") && !branch_text.contains("源会话摘要"),
+            "分支不应带走摘要：{branch_text}"
+        );
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        assert!(
+            h.all_text().contains("查看压缩摘要"),
+            "原会话自己的摘要应仍在内存展示：{}",
+            h.all_text()
+        );
+        h.click("查看压缩摘要");
+        assert!(h.all_text().contains("源会话摘要"));
+    }
+
+    #[test]
+    fn compaction_summary_does_not_leak_across_chat_switch() {
+        let with_summary = |question: &str, summary: &str| {
+            let mut t = turn(question, "答", "");
+            assert!(!t.consume(Ok(event("step", "上下文压缩完成"))));
+            assert!(!t.consume(Ok(event("compaction_summary", summary))));
+            t
+        };
+        let mut plain = turn("丙问", "答", "");
+        assert!(!plain.consume(Ok(event("step", "上下文压缩完成"))));
+        let assistant = Assistant {
+            history: vec![
+                Chat {
+                    title: "会话甲".into(),
+                    turns: vec![with_summary("甲问", "甲会话摘要")],
+                    ..Default::default()
+                },
+                Chat {
+                    title: "会话乙".into(),
+                    turns: vec![with_summary("乙问", "乙会话摘要")],
+                    ..Default::default()
+                },
+                Chat { title: "会话丙".into(), turns: vec![plain], ..Default::default() },
+            ],
+            active: Some(0),
+            ..Default::default()
+        };
+        let mut h = Harness::new(assistant, memory_db(), false, 480., Theme::dark());
+        h.click("查看压缩摘要");
+        assert!(h.all_text().contains("甲会话摘要") && !h.all_text().contains("乙会话摘要"));
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        assert!(
+            !h.all_text().contains("甲会话摘要") && !h.all_text().contains("乙会话摘要"),
+            "切换后未展开的新会话不应显示旧摘要：{}",
+            h.all_text()
+        );
+        h.click("查看压缩摘要");
+        let text = h.all_text();
+        assert!(
+            text.contains("乙会话摘要") && !text.contains("甲会话摘要"),
+            "会话乙只显示自己的摘要：{text}"
+        );
+        h.app.assistant.select_chat(Some(2), false);
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(
+            !text.contains("查看压缩摘要")
+                && !text.contains("甲会话摘要")
+                && !text.contains("乙会话摘要"),
+            "无摘要会话不显示展开入口：{text}"
+        );
+        h.app.assistant.select_chat(Some(0), false);
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(
+            text.contains("甲会话摘要") && !text.contains("乙会话摘要"),
+            "切回会话甲仍只显示自己的摘要：{text}"
+        );
+    }
+
+    #[test]
+    fn compaction_summary_is_capped_and_ignores_blank_text() {
+        let huge = format!("{}尾", "界".repeat(6000));
+        let mut bounded = turn("大摘要", "答", "");
+        assert!(!bounded.consume(Ok(event("step", "上下文压缩完成"))));
+        assert!(!bounded.consume(Ok(event("compaction_summary", &huge))));
+        let mut blank = turn("无摘要问题", "答二", "");
+        assert!(!blank.consume(Ok(event("step", "上下文压缩完成"))));
+        assert!(!blank.consume(Ok(event("compaction_summary", " \n\t "))));
+        let mut h = Harness::conversation(vec![bounded, blank]);
+        assert_eq!(
+            h.all_text().matches("查看压缩摘要").count(),
+            1,
+            "空白摘要不应创建入口：{}",
+            h.all_text()
+        );
+        h.click("查看压缩摘要");
+        let text = h.all_text();
+        assert_eq!(
+            text.matches('界').count(),
+            5461,
+            "摘要应截断到 16 KiB 内的完整码点"
+        );
+        assert!(!text.contains('尾'), "超限尾部不应显示");
+    }
+
+    #[test]
+    fn thinking_excerpt_shows_until_body_output() {
+        let mut phase = String::new();
+        let mut excerpt = String::new();
+        observe(&mut phase, &mut excerpt, "thinking", "开始思考");
+        observe(&mut phase, &mut excerpt, "thinking_excerpt", "先核对 src/ai/mod.rs 的状态行");
+        assert_eq!(excerpt, "先核对 src/ai/mod.rs 的状态行");
+        // 无关事件不清空，摘录留在状态行。
+        observe(&mut phase, &mut excerpt, "step", "正在压缩上下文");
+        assert_eq!(excerpt, "先核对 src/ai/mod.rs 的状态行");
+        observe(&mut phase, &mut excerpt, "delta", "结论：");
+        assert!(excerpt.is_empty(), "正文开始后不能继续显示思考摘录");
+        assert_eq!(phase, "正在生成");
+    }
+
+    #[test]
+    fn thinking_excerpt_clears_on_tool_and_thinking_end() {
+        for (kind, text) in [("tool", "read · 已完成 · 320ms"), ("retry", "超时，自动重试 1/3"), ("thinking", "思考结束")] {
+            let mut phase = String::new();
+            let mut excerpt = String::new();
+            observe(&mut phase, &mut excerpt, "thinking_excerpt", "最近一段思考");
+            observe(&mut phase, &mut excerpt, kind, text);
+            assert!(excerpt.is_empty(), "{kind} 之后应清空思考摘录");
+        }
+    }
+
+    #[test]
+    fn thinking_excerpt_stays_out_of_turn_json() {
+        let mut t = Turn::default();
+        for (kind, text) in [("thinking", "开始思考"), ("thinking_excerpt", "仅内存的摘录"), ("thinking", "思考结束")] {
+            assert!(!t.consume(Ok(event(kind, text))));
+        }
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("excerpt") && !json.contains("仅内存的摘录"), "{json}");
+        assert_eq!(t.thinking, ["开始思考", "思考结束"]);
+    }
+
     #[test]
     fn search_chats_matches_title_answer_case_insensitively_and_builds_snippets() {
         let long_answer = format!("第一段回答正文\n{}", "续".repeat(40));
@@ -1790,14 +3483,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let hits = assistant.search_chats("发布");
+        let hits = assistant.search_chats(&query_terms("发布"));
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].index, hits[0].title.as_str(), hits[0].archived), (0, "发布检查清单", false));
         assert!(hits[0].snippet.starts_with("第一段回答正文 续"), "{:?}", hits[0].snippet);
         assert!(hits[0].snippet.ends_with('…'), "{:?}", hits[0].snippet);
         assert!(!hits[0].snippet.contains('\n'));
 
-        let hits = assistant.search_chats("needle");
+        let hits = assistant.search_chats(&query_terms("needle"));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].index, 1);
         assert!(hits[0].snippet.starts_with('…'), "{:?}", hits[0].snippet);
@@ -1805,16 +3498,16 @@ mod tests {
         assert!(hits[0].snippet.contains("NEEDLE"), "{:?}", hits[0].snippet);
         assert!(!hits[0].snippet.contains('\n'), "{:?}", hits[0].snippet);
 
-        let hits = assistant.search_chats("error-code");
+        let hits = assistant.search_chats(&query_terms("error-code"));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].index, 1);
         assert!(hits[0].snippet.contains("ERROR-CODE"), "{:?}", hits[0].snippet);
 
-        let hits = assistant.search_chats("无回答的标题");
+        let hits = assistant.search_chats(&query_terms("无回答的标题"));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].snippet, "");
-        assert!(assistant.search_chats("").is_empty());
-        assert!(assistant.search_chats("   ").is_empty());
+        assert!(assistant.search_chats(&query_terms("")).is_empty());
+        assert!(assistant.search_chats(&query_terms("   ")).is_empty());
     }
 
     #[test]
@@ -1829,7 +3522,7 @@ mod tests {
             })
             .collect();
         let assistant = Assistant { history, ..Default::default() };
-        let hits = assistant.search_chats("alpha");
+        let hits = assistant.search_chats(&query_terms("alpha"));
         assert_eq!(hits.len(), 8);
         assert_eq!(
             hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
@@ -1842,6 +3535,87 @@ mod tests {
         assert!(hits[7].archived);
         assert!(hits[..7].iter().all(|hit| !hit.archived));
         assert!(hits.iter().all(|hit| hit.snippet.contains("ALPHA")));
+    }
+
+    #[test]
+    fn search_chats_requires_all_terms_across_title_turns_and_fields() {
+        let history = vec![
+            search_chat(
+                "ALPHA 标题",
+                false,
+                vec![
+                    turn("问题包含 beta", "第一回答", ""),
+                    turn("第二问", "回答包含 delta", "ERROR 记录 gamma"),
+                ],
+            ),
+            search_chat("仅标题命中 alpha", false, vec![]),
+            search_chat("只命中单词", false, vec![turn("问题", "只有 alpha 一个词", "")]),
+        ];
+        let assistant = Assistant { history, ..Default::default() };
+        // 单词只命中错误字段时仍返回错误片段。
+        let hits = assistant.search_chats(&query_terms("gamma"));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("gamma"), "{:?}", hits[0].snippet);
+        // 四词分布在标题、问题、回答与错误里，缺任意一词都不命中。
+        assert!(assistant.search_chats(&query_terms("alpha beta gamma missing")).is_empty());
+        let hits = assistant.search_chats(&query_terms("ALPHA beta gamma delta"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 0);
+        assert!(assistant.search_chats(&query_terms("   ")).is_empty());
+    }
+
+    #[test]
+    fn search_chats_skips_single_term_chats_before_capping_and_picks_best_snippet() {
+        let mut history = vec![search_chat(
+            "旧双词命中",
+            true,
+            vec![turn("复核", "旧会话同时覆盖 alpha 与 beta 两个词", "")],
+        )];
+        history.extend((0..8).map(|i| {
+            search_chat(&format!("新单词{i}"), false, vec![turn("复核", "只有 alpha 一个词", "")])
+        }));
+        let assistant = Assistant { history, ..Default::default() };
+        let hits = assistant.search_chats(&query_terms("alpha beta"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 0);
+        assert!(hits[0].archived);
+        let snippet = hits[0].snippet.to_lowercase();
+        assert!(snippet.contains("alpha") && snippet.contains("beta"), "{:?}", hits[0].snippet);
+
+        let many: Vec<Chat> = (0..10)
+            .map(|i| search_chat(&format!("双词{i}"), false, vec![turn("问题", "alpha 与 beta 都命中", "")]))
+            .collect();
+        let hits = Assistant { history: many, ..Default::default() }.search_chats(&query_terms("alpha beta"));
+        assert_eq!(hits.iter().map(|hit| hit.index).collect::<Vec<_>>(), vec![9, 8, 7, 6, 5, 4, 3, 2]);
+        assert!(hits.iter().all(|hit| !hit.archived));
+    }
+
+    #[test]
+    fn snippets_keep_first_match_context_and_stream_boundaries() {
+        let head = "界".repeat(SNIPPET_HEAD + 1);
+        assert_eq!(head_snippet(&head), format!("{}…", "界".repeat(SNIPPET_HEAD)));
+        assert_eq!(
+            around_snippet("标题\r\nNeedle\r结尾\n", "needle").as_deref(),
+            Some("标题 Needle 结尾 ")
+        );
+        assert_eq!(around_snippet("aİb", "i").as_deref(), Some("aİb"));
+        assert_eq!(around_snippet("aİb", "i\u{307}").as_deref(), Some("aİb"));
+        assert_eq!(find_ci_span("abababc", "ababc"), Some((2, 7)));
+        assert_eq!(find_ci_span("aaaaa", "aaaaab"), None);
+        let first = format!(
+            "{}needle{}needle",
+            "甲".repeat(SNIPPET_CONTEXT + 1),
+            "乙".repeat(SNIPPET_CONTEXT + 1)
+        );
+        let expected = format!(
+            "…{}needle{}…",
+            "甲".repeat(SNIPPET_CONTEXT),
+            "乙".repeat(SNIPPET_CONTEXT)
+        );
+        assert_eq!(around_snippet(&first, "needle").as_deref(), Some(expected.as_str()));
+        assert_eq!(find_ci_span("", "needle"), None);
+        assert_eq!(find_ci_span("abc", ""), None);
+        assert_eq!(find_ci_span("x", &"a".repeat(100_000)), None);
     }
 
     #[test]
@@ -2044,7 +3818,7 @@ mod tests {
     }
 
     #[test]
-    fn new_review_and_existing_drafts_stay_private_and_separate() {
+    fn new_review_and_existing_drafts_stay_separate_and_only_chat_draft_is_backed_up() {
         let mut h = Harness::conversation(vec![turn("原问题", "原回答", "")]);
         h.type_draft("未发送甲");
         h.click("更多");
@@ -2071,12 +3845,10 @@ mod tests {
         assert!(h.all_text().contains("未发送甲"));
         let stored = store::get::<serde_json::Value>(&h.app.db, "aiChatSessions").unwrap();
         assert_eq!(stored[0]["turns"][0]["answer"], "原回答");
-        assert!(stored[0].get("draft").is_none() && stored[0].get("view").is_none());
-        assert!(
-            Assistant::load(&h.app.db).unwrap().history[0]
-                .draft
-                .is_empty()
-        );
+        // 未发送草稿按会话落库以便重启恢复，新对话与复核草稿不落到别的会话上，视图状态仍不落库。
+        assert_eq!(stored[0]["draft"], serde_json::json!("未发送甲"));
+        assert!(stored[0].get("view").is_none(), "视图折叠状态不落库");
+        assert_eq!(Assistant::load(&h.app.db).unwrap().history[0].draft, "未发送甲");
     }
 
     #[test]
@@ -2216,7 +3988,7 @@ mod tests {
         let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
         let chat = h.app.assistant.chat_mut();
         for text in ["第一条", "第二条\n补充"] {
-            chat.queue.push_back(QueuedMessage { text: text.into(), images: vec![] });
+            chat.queue.push_back(QueuedMessage { text: text.into(), images: vec![], next: false });
         }
         chat.queue_paused = true;
         h.frame();
@@ -2252,7 +4024,7 @@ mod tests {
         let mut h = Harness::conversation(vec![turn("问题", "回答", "")]);
         for i in 1..=9 {
             h.app.assistant.chat_mut().queue.push_back(QueuedMessage {
-                text: format!("第 {i} 条"), images: vec![],
+                text: format!("第 {i} 条"), images: vec![], next: false,
             });
         }
         h.frame();
@@ -2629,6 +4401,20 @@ mod tests {
             }],
         )];
         (status, diffs)
+    }
+
+    fn panel_demo_pr() -> git::PullRequest {
+        git::PullRequest {
+            number: 42,
+            title: "为 Git 面板补只读 PR 卡片".into(),
+            state: "OPEN".into(),
+            draft: false,
+            url: "https://github.com/xrjjing/doggy-toolbox-rust/pull/42".into(),
+            base: "main".into(),
+            head: "feature/pr-card".into(),
+            review: git::ReviewDecision::Approved,
+            checks: git::CheckCounts { pass: 3, fail: 1, pending: 1, skip: 2 },
+        }
     }
 
     fn pointer_click_value(h: &mut Harness, value: &str) {
@@ -3082,22 +4868,42 @@ mod tests {
         h.frame();
     }
 
-    fn wait_terminal_finished(h: &mut Harness, code: Option<i32>) {
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            h.frame();
-            if h.app.assistant.terminal.status() == terminal::Status::Finished(code) {
-                break;
-            }
-            assert!(
-                Instant::now() < until,
-                "等待命令结束超时：{:?}",
-                h.app.assistant.terminal.status()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    fn terminal_search_node(h: &Harness) -> Option<Node> {
+        h.nodes()
+            .into_iter()
+            .find(|node| node.role() == Role::TextInput && node.label() == Some("搜索输出"))
+    }
+
+    fn set_terminal_search(h: &mut Harness, value: &str) {
+        let id = h
+            .ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some("搜索输出")
+            })
+            .unwrap()
+            .0;
+        assert!(h.ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: Some(cpui::accesskit::ActionData::Value(value.into())),
+        }));
         h.frame();
         h.frame();
+    }
+
+    fn wait_terminal_output(h: &mut Harness, needle: &str) {
+        wait_until_ui(h, "终端输出", |h| {
+            h.app
+                .assistant
+                .terminal
+                .output()
+                .lines()
+                .any(|line| line.trim() == needle)
+        });
     }
 
     fn click_node_center(h: &mut Harness, node: &Node) {
@@ -3128,26 +4934,29 @@ mod tests {
                 h.frame();
                 h.click("运行命令");
                 assert!(terminal_placeholder_node(&h).is_some(), "{name}/{width}: 面板缺少命令输入框");
+                assert!(h.all_text().contains("终端 1"), "{name}/{width}: 默认标签应为终端 1\n{}", h.all_text());
                 assert!(!h.all_text().contains("hello-terminal"), "{name}/{width}: 未运行前不应出现输出");
                 set_terminal_command(
                     &mut h,
-                    "printf 'hello-terminal\\nsecond-line\\n'; printf 'stderr-terminal\\n' >&2",
+                    "printf 'hello-terminal\\nsecond-line\\n'; printf 'stderr-terminal\\n' >&2; echo ALL_OUT",
                 );
-                h.click("运行");
-                wait_terminal_finished(&mut h, Some(0));
+                h.click("发送");
+                wait_terminal_output(&mut h, "ALL_OUT");
                 let text = h.all_text();
-                for expected in ["hello-terminal", "second-line", "stderr-terminal", "已完成"] {
+                for expected in [
+                    "hello-terminal",
+                    "second-line",
+                    "stderr-terminal",
+                    "运行中",
+                    "行式终端：不支持 vim/htop 等全屏光标应用",
+                ] {
                     assert!(text.contains(expected), "{name}/{width}: 终端面板缺少 {expected:?}\n{text}");
                 }
                 h.assert_fits(width);
-                if width == 842. {
-                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase3");
-                    std::fs::create_dir_all(&dir).unwrap();
-                    h.snapshot(&dir.join(format!("terminal-panel-{name}.png")));
-                }
                 h.click("运行命令");
                 assert!(terminal_placeholder_node(&h).is_none(), "{name}/{width}: 再次点击未收起面板");
                 assert!(!h.all_text().contains("hello-terminal"), "{name}/{width}: 收起面板后旧输出仍显示");
+                assert!(h.app.assistant.terminal.is_running(), "{name}/{width}: 收起面板不应杀掉 shell");
                 h.assert_fits(width);
             }
         }
@@ -3163,19 +4972,19 @@ mod tests {
         h.frame();
         h.frame();
         h.click("运行命令");
-        let command = "printf 'enter-terminal\\n'";
+        let command = "printf 'enter-terminal\\n'; echo ENTER_DONE";
         set_terminal_command(&mut h, command);
         let input = terminal_input_node(&h).expect("命令输入框");
         click_node_center(&mut h, &input);
         h.ctx.input.push_key(cpui::Key::Enter);
         h.frame();
         h.frame();
-        wait_terminal_finished(&mut h, Some(0));
+        wait_terminal_output(&mut h, "ENTER_DONE");
         assert!(h.all_text().contains("enter-terminal"), "{}", h.all_text());
         h.assert_fits(842.);
 
         set_terminal_command(&mut h, "sleep 5");
-        h.click("运行");
+        h.click("发送");
         h.frame();
         h.frame();
         assert!(h.app.assistant.terminal.is_running());
@@ -3187,7 +4996,8 @@ mod tests {
         h.frame();
         assert!(!h.app.assistant.terminal.is_running());
         let text = h.all_text();
-        assert!(text.contains("已停止"), "{text}");
+        assert!(text.contains("已结束"), "{text}");
+        assert!(text.contains("重新启动"), "{text}");
         h.assert_fits(842.);
     }
 
@@ -3216,7 +5026,7 @@ mod tests {
             h.all_text()
         );
         set_terminal_command(&mut h, "echo hi");
-        h.click("运行");
+        h.click("发送");
         h.frame();
         h.frame();
         let text = h.all_text();
@@ -3227,6 +5037,111 @@ mod tests {
         );
         assert!(!h.app.assistant.terminal.is_running());
         h.assert_fits(480.);
+    }
+
+    #[test]
+    fn terminal_panel_tabs_search_ctrl_c_and_history_fit_themes() {
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for width in [480., 842.] {
+                let dir = E2eDir::new("terminal-ui");
+                let mut h = offscreen_at(cwd_assistant(dir.path()), width, theme);
+                h.click("运行命令");
+                let text = h.all_text();
+                for expected in ["终端 1", "新建终端", "中断 Ctrl+C", "停止"] {
+                    assert!(text.contains(expected), "{name}/{width}: 缺少控件文案 {expected:?}\n{text}");
+                }
+                assert!(terminal_search_node(&h).is_some(), "{name}/{width}: 缺少搜索输入框");
+                for label in ["新建终端", "中断 Ctrl+C", "停止"] {
+                    assert!(
+                        h.nodes().iter().any(|node| node.role() == Role::Button && node.label() == Some(label)),
+                        "{name}/{width}: 按钮 {label:?} 缺少 aria_label"
+                    );
+                }
+                h.assert_fits(width);
+
+                h.click("新建终端");
+                let text = h.all_text();
+                assert!(text.contains("终端 2"), "{name}/{width}: 新建终端后缺少终端 2\n{text}");
+                assert_eq!(h.app.assistant.terminal.tab_count(), 2);
+                assert!(
+                    h.nodes().iter().any(|node| node.label() == Some("关闭 终端 2")),
+                    "{name}/{width}: 关闭标签缺少 aria_label"
+                );
+                h.click("关闭 终端 2");
+                assert_eq!(h.app.assistant.terminal.tab_count(), 1);
+                h.assert_fits(width);
+
+                set_terminal_command(
+                    &mut h,
+                    "printf '\\141lpha-one\\n\\141lpha-two\\n\\142eta-out\\n'; echo SEARCH_DONE",
+                );
+                h.click("发送");
+                wait_terminal_output(&mut h, "SEARCH_DONE");
+                set_terminal_search(&mut h, "ALPHA");
+                let text = h.all_text();
+                assert!(text.contains("命中 2 行"), "{name}/{width}: 搜索缺少命中计数\n{text}");
+                assert!(text.contains("alpha-one") && text.contains("alpha-two"), "{text}");
+                assert!(!text.contains("beta-out"), "{name}/{width}: 搜索应隐藏未命中行\n{text}");
+                h.assert_fits(width);
+                set_terminal_search(&mut h, "");
+                assert!(h.all_text().contains("beta-out"), "{name}/{width}: 清空搜索应恢复尾部输出");
+                h.assert_fits(width);
+                let search = terminal_search_node(&h).expect("搜索输入框");
+                click_node_center(&mut h, &search);
+                h.ctx.input.text.push_str("beta");
+                h.frame();
+                h.frame();
+                assert_eq!(h.app.assistant.terminal.search(), "beta", "{name}/{width}: 点击搜索框后输入未生效");
+                assert!(h.all_text().contains("命中 1 行"), "{name}/{width}: 点击输入后未重新计数");
+                assert!(!h.all_text().contains("alpha-one"), "{name}/{width}: 新搜索词应过滤旧行");
+                set_terminal_search(&mut h, "");
+
+                let input = terminal_input_node(&h).expect("命令输入框");
+                click_node_center(&mut h, &input);
+                h.ctx.input.push_key(cpui::Key::Up);
+                h.frame();
+                h.frame();
+                assert!(
+                    h.app.assistant.terminal.command().contains("printf"),
+                    "{name}/{width}: 上键未回翻命令历史：{:?}",
+                    h.app.assistant.terminal.command()
+                );
+                h.ctx.input.push_key(cpui::Key::Down);
+                h.frame();
+                h.frame();
+                assert_eq!(h.app.assistant.terminal.command(), "", "{name}/{width}: 下键未恢复空输入");
+
+                set_terminal_command(&mut h, "sleep 5");
+                h.click("发送");
+                h.click("中断 Ctrl+C");
+                h.frame();
+                h.frame();
+                assert!(h.app.assistant.terminal.is_running(), "{name}/{width}: Ctrl+C 后 shell 应继续运行");
+                h.assert_fits(width);
+                h.click("停止");
+                h.frame();
+                h.frame();
+                assert!(h.all_text().contains("已结束"), "{}", h.all_text());
+                h.assert_fits(width);
+            }
+        }
+    }
+
+    #[test]
+    fn code_block_runs_in_terminal_end_to_end() {
+        let dir = E2eDir::new("run-code");
+        let mut h = offscreen_at(cwd_assistant(dir.path()), 842., Theme::light());
+        h.app.assistant.history[0].turns[0].answer =
+            "下面执行：\n\n```sh\nprintf 'RUN_FROM_CODE\\n'\n```\n".into();
+        h.frame();
+        h.frame();
+        assert!(!h.app.assistant.terminal.is_open());
+        h.click("在终端运行代码块");
+        h.frame();
+        h.frame();
+        assert!(h.app.assistant.terminal.is_open(), "点击后应打开终端面板");
+        wait_terminal_output(&mut h, "RUN_FROM_CODE");
+        h.app.assistant.terminal.stop();
     }
 
     #[test]
@@ -3244,9 +5159,9 @@ mod tests {
         h.frame();
         h.frame();
         h.click("运行命令");
-        set_terminal_command(&mut h, "printf 'three-panels\\n'");
-        h.click("运行");
-        wait_terminal_finished(&mut h, Some(0));
+        set_terminal_command(&mut h, "printf 'three-panels\\n'; echo THREE_DONE");
+        h.click("发送");
+        wait_terminal_output(&mut h, "THREE_DONE");
         assert!(h.all_text().contains("three-panels"));
 
         h.click("项目文件");
@@ -3349,6 +5264,117 @@ mod tests {
         }
         h.frame();
         h.frame();
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: 信号 0 只检查进程是否存在，不发送实际信号。
+        unsafe { kill(pid as i32, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn child_pid(parent: u32) -> u32 {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-ax", "-o", "pid=,ppid="])
+                .output()
+                .unwrap();
+            let found = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let pid: u32 = parts.next()?.parse().ok()?;
+                    let ppid: u32 = parts.next()?.parse().ok()?;
+                    (ppid == parent).then_some(pid)
+                })
+                .next();
+            if let Some(pid) = found {
+                return pid;
+            }
+            assert!(Instant::now() < until, "未找到进程 {parent} 的子 shell");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_dead(pids: &[u32]) {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if pids.iter().all(|&pid| !process_alive(pid)) {
+                return;
+            }
+            assert!(Instant::now() < until, "进程未回收：{pids:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn terminal_switch_chat_terminates_all_tabs_and_kills_shells() {
+        let dir = E2eDir::new("terminal-switch");
+        let mut assistant = cwd_assistant(dir.path());
+        assistant.history.push(Chat {
+            title: "会话乙".into(),
+            turns: vec![turn("问题乙", "回答乙", "")],
+            session: Some(Session {
+                cwd: dir.path().into(),
+                provider: "pi".into(),
+                model: String::new(),
+                effort: String::new(),
+            }),
+            ..Default::default()
+        });
+        let mut h = offscreen_at(assistant, 842., Theme::light());
+        h.click("运行命令");
+        let first_script = h.app.assistant.terminal.active_pid().expect("标签一 shell");
+        let first_shell = child_pid(first_script);
+        h.click("新建终端");
+        let second_script = h.app.assistant.terminal.active_pid().expect("标签二 shell");
+        let second_shell = child_pid(second_script);
+        assert_eq!(h.app.assistant.terminal.tab_count(), 2);
+        assert!(process_alive(first_script) && process_alive(second_script));
+
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        assert_eq!(h.app.assistant.terminal.tab_count(), 0);
+        assert!(h.app.assistant.terminal.output().is_empty());
+        wait_dead(&[first_script, first_shell, second_script, second_shell]);
+        h.assert_fits(842.);
+    }
+
+    #[test]
+    fn terminal_phase8_snapshots() {
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase8");
+        std::fs::create_dir_all(&out).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let dir = E2eDir::new("terminal-snap");
+            let mut h = offscreen_at(cwd_assistant(dir.path()), 842., theme);
+            h.click("运行命令");
+            set_terminal_command(
+                &mut h,
+                r"printf '\141lpha-build\n\142eta-test\n\344\270\255\346\226\207\346\265\213\350\257\225\n'; echo SNAP_ONE",
+            );
+            h.click("发送");
+            wait_terminal_output(&mut h, "SNAP_ONE");
+            h.click("新建终端");
+            set_terminal_command(&mut h, r"printf '\164ab-two\n'; echo SNAP_TWO");
+            h.click("发送");
+            wait_terminal_output(&mut h, "SNAP_TWO");
+            h.assert_fits(842.);
+            h.snapshot(&out.join(format!("terminal-tabs-{name}.png")));
+
+            h.click("切换到 终端 1");
+            set_terminal_search(&mut h, "中文");
+            let text = h.all_text();
+            assert!(text.contains("中文测试") && text.contains("命中 1 行"), "{text}");
+            assert!(!text.contains("beta-test"), "{text}");
+            h.assert_fits(842.);
+            h.snapshot(&out.join(format!("terminal-search-{name}.png")));
+        }
     }
 
     fn offscreen_at(assistant: Assistant, width: f32, theme: Theme) -> Harness {
@@ -3498,17 +5524,15 @@ mod tests {
         });
         let mut h = offscreen_at(assistant, 842., Theme::light());
         h.click("运行命令");
-        set_terminal_command(&mut h, "printf 'e2e-ok\\n'");
-        h.click("运行");
-        wait_until_ui(&mut h, "命令真实执行完成", |h| {
-            matches!(h.app.assistant.terminal.status(), terminal::Status::Finished(Some(0)))
-                && h.all_text().contains("e2e-ok")
-                && h.all_text().contains("已完成")
-        });
+        set_terminal_command(&mut h, "printf 'e2e-ok\\n'; echo E2E_DONE");
+        h.click("发送");
+        wait_terminal_output(&mut h, "E2E_DONE");
+        assert!(h.all_text().contains("e2e-ok"), "{}", h.all_text());
+        assert_eq!(h.app.assistant.terminal.status(), terminal::Status::Running);
         h.assert_fits(842.);
 
         set_terminal_command(&mut h, "sleep 5");
-        h.click("运行");
+        h.click("发送");
         wait_until_ui(&mut h, "sleep 命令进入运行中", |h| {
             h.app.assistant.terminal.is_running() && h.all_text().contains("运行中")
         });
@@ -3520,15 +5544,16 @@ mod tests {
             started.elapsed()
         );
         assert!(!h.app.assistant.terminal.is_running());
-        assert!(h.all_text().contains("已停止"), "{}", h.all_text());
+        assert!(h.all_text().contains("已结束"), "{}", h.all_text());
         h.assert_fits(842.);
 
         h.app.assistant.select_chat(Some(1), false);
         h.frame();
         h.frame();
         let text = h.all_text();
-        assert!(!text.contains("e2e-ok") && !text.contains("已停止"), "切会话后应清空输出与状态\n{text}");
+        assert!(!text.contains("e2e-ok") && !text.contains("已结束"), "切会话后应清空输出与状态\n{text}");
         assert!(h.app.assistant.terminal.output().is_empty());
+        assert_eq!(h.app.assistant.terminal.tab_count(), 0);
         assert!(terminal_placeholder_node(&h).is_some(), "{text}");
         h.assert_fits(842.);
     }
@@ -3572,6 +5597,173 @@ mod tests {
         assert!(text.contains("feature/git-panel"), "切换会话后应重新读取当前仓库\n{text}");
         assert!(!text.contains("let old = 1;"), "切换会话应丢弃旧展开结果");
         assert!(matches!(h.app.assistant.git.status(), Some(git::StatusState::Ready(_))));
+    }
+
+    #[test]
+    fn git_panel_pr_card_shows_badges_counts_review_and_fits_themes() {
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            for width in [480., 842.] {
+                let (status, diffs) = panel_demo_repo();
+                let cwd = "/tmp/doggy-git-panel";
+                let mut assistant = cwd_assistant(cwd);
+                assistant.git.inject_for_test(cwd, status, diffs);
+                assistant.git.inject_pr_for_test(cwd, git::PrState::Ready(panel_demo_pr()));
+                let mut h = offscreen_at(assistant, width, theme);
+                h.click("仓库改动");
+                let text = h.all_text();
+                for expected in [
+                    "#42 为 Git 面板补只读 PR 卡片",
+                    "待合并",
+                    "1 项失败",
+                    "评审：已批准",
+                    "通过 3 · 失败 1 · 进行中 1 · 跳过 2",
+                ] {
+                    assert!(text.contains(expected), "{name}/{width}: PR 卡片缺少 {expected:?}\n{text}");
+                }
+                assert!(
+                    h.nodes().iter().all(|node| {
+                        node.role() != Role::Button
+                            || !matches!(node.label(), Some("合并" | "关闭" | "批准" | "合并拉取请求"))
+                    }),
+                    "{name}/{width}: PR 卡片不应出现写操作按钮"
+                );
+                if width == 842. {
+                    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("target/verification/phase7");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    h.snapshot(&dir.join(format!("git-pr-{name}.png")));
+                }
+                h.assert_fits(width);
+            }
+        }
+    }
+
+    #[test]
+    fn git_panel_pr_missing_and_unavailable_show_one_hint_line() {
+        for (injected, expected) in [
+            (None, "未找到关联 PR"),
+            (
+                Some(git::PrState::Unavailable("无法读取 PR 状态：未找到 gh 命令".into())),
+                "无法读取 PR 状态：未找到 gh 命令",
+            ),
+        ] {
+            let (status, diffs) = panel_demo_repo();
+            let cwd = "/tmp/doggy-git-panel";
+            let mut assistant = cwd_assistant(cwd);
+            assistant.git.inject_for_test(cwd, status, diffs);
+            if let Some(pr) = injected {
+                assistant.git.inject_pr_for_test(cwd, pr);
+            }
+            let mut h = offscreen_at(assistant, 480., Theme::light());
+            h.click("仓库改动");
+            let text = h.all_text();
+            assert!(text.contains(expected), "缺少 PR 说明行 {expected:?}\n{text}");
+            assert!(!text.contains("#42 "), "无 PR 时不应显示卡片\n{text}");
+            h.assert_fits(480.);
+        }
+    }
+
+    #[test]
+    fn git_panel_pr_refresh_clears_old_card_and_reloads() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let repo = E2eDir::new("git-pr-refresh");
+            repo.git(&["init", "-q"]);
+            repo.write("app.txt", b"ok\n");
+            repo.commit_all("初始提交");
+            let root = std::path::Path::new(repo.path());
+            let bin = root.join("fake-bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let json_path = root.join("pr.json");
+            std::fs::write(
+                &json_path,
+                r#"{"number":1,"title":"旧 PR 标题","state":"OPEN","isDraft":false,"statusCheckRollup":[{"conclusion":"SUCCESS"}]}"#,
+            )
+            .unwrap();
+            let gh = bin.join("gh");
+            std::fs::write(
+                &gh,
+                format!("#!/bin/sh\n/bin/sleep 0.3\n/bin/cat '{}'\n", json_path.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut assistant = cwd_assistant(repo.path());
+            assistant.git.use_gh_for_test(vec![bin], Duration::from_secs(2));
+            let mut h = offscreen_at(assistant, 842., Theme::light());
+            h.click("仓库改动");
+            wait_until_ui(&mut h, "PR 卡片首次读取", |h| {
+                h.all_text().contains("#1 旧 PR 标题")
+            });
+            assert!(h.all_text().contains("检查通过"), "{}", h.all_text());
+
+            std::fs::write(
+                &json_path,
+                r#"{"number":2,"title":"新 PR 标题","state":"OPEN","isDraft":true,"reviewDecision":"CHANGES_REQUESTED","statusCheckRollup":[{"conclusion":"FAILURE"},{"conclusion":"FAILURE"}]}"#,
+            )
+            .unwrap();
+            h.click("刷新");
+            let after_refresh = h.all_text();
+            assert!(!after_refresh.contains("旧 PR 标题"), "刷新后旧 PR 应清空\n{after_refresh}");
+            wait_until_ui(&mut h, "PR 卡片刷新重取", |h| {
+                h.all_text().contains("#2 新 PR 标题")
+            });
+            let text = h.all_text();
+            for expected in ["草稿", "2 项失败", "评审：需要修改", "通过 0 · 失败 2 · 进行中 0 · 跳过 0"] {
+                assert!(text.contains(expected), "刷新后缺少 {expected:?}\n{text}");
+            }
+            assert!(!text.contains("旧 PR 标题"), "{text}");
+            h.assert_fits(842.);
+        }
+    }
+
+    #[test]
+    fn git_panel_pr_disappears_when_switching_chat() {
+        let (status, diffs) = panel_demo_repo();
+        let first = "/tmp/doggy-git-panel";
+        let second = "/tmp/doggy-git-pr-other";
+        let mut assistant = Assistant {
+            history: vec![
+                Chat {
+                    title: "会话甲".into(),
+                    turns: vec![turn("问题甲", "回答甲", "")],
+                    session: Some(Session {
+                        cwd: first.into(),
+                        provider: "pi".into(),
+                        model: String::new(),
+                        effort: String::new(),
+                    }),
+                    ..Default::default()
+                },
+                Chat {
+                    title: "会话乙".into(),
+                    turns: vec![turn("问题乙", "回答乙", "")],
+                    session: Some(Session {
+                        cwd: second.into(),
+                        provider: "pi".into(),
+                        model: String::new(),
+                        effort: String::new(),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            active: Some(0),
+            ..Default::default()
+        };
+        assistant.git.inject_for_test(first, status, diffs);
+        assistant.git.inject_pr_for_test(first, git::PrState::Ready(panel_demo_pr()));
+        let mut h = offscreen_at(assistant, 842., Theme::light());
+        h.click("仓库改动");
+        assert!(h.all_text().contains("#42 为 Git 面板补只读 PR 卡片"), "{}", h.all_text());
+
+        h.app.assistant.select_chat(Some(1), false);
+        h.frame();
+        h.frame();
+        let text = h.all_text();
+        assert!(!text.contains("为 Git 面板补只读 PR 卡片"), "切换会话后旧 PR 卡片应消失\n{text}");
+        assert!(!text.contains("#42 "), "{text}");
+        h.assert_fits(842.);
     }
 
     #[test]
@@ -4052,5 +6244,79 @@ mod tests {
             original.contains("Pi"),
             "旧消息未显示 Agent 名称：{original}"
         );
+    }
+
+    /// B1 验收：每轮用量胶囊与悬停明细、侧栏完成/失败状态、明暗主题截图。
+    #[test]
+    fn b1_usage_capsule_hover_and_sidebar_status_snapshot() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase10");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let mut ok = turn("问题一", "回答一", "");
+            ok.metrics = Some(Metrics {
+                input: Some(9000),
+                output: Some(500),
+                cache_read: Some(6300),
+                cache_write: Some(120),
+                context_used: Some(45000),
+                context_limit: Some(200000),
+                mcp: 2,
+                requests: Some(1),
+                cost: Some(0.12),
+            });
+            ok.elapsed_ms = 4000;
+            let failed = turn("问题二", "", "调用失败：网络中断");
+            let assistant = Assistant {
+                history: vec![
+                    Chat { title: "已完成会话".into(), turns: vec![ok], ..Default::default() },
+                    Chat { title: "失败会话".into(), turns: vec![failed], ..Default::default() },
+                ],
+                active: Some(0),
+                ..Default::default()
+            };
+            let mut h = Harness::new(assistant, memory_db(), false, 842., theme);
+            h.target = Offscreen::new(842., 900., 1.).unwrap();
+            h.frame();
+            h.frame();
+            let meter = h
+                .nodes()
+                .into_iter()
+                .find(|n| n.role() == Role::Meter)
+                .expect("缺少每轮用量胶囊");
+            let label = meter.value().unwrap_or_default();
+            assert!(
+                label.contains("tokens/s") && label.contains("Token") && label.contains('$'),
+                "{name}: 胶囊文案应含速度、总量与费用：{label}"
+            );
+            let rect = meter.bounds().expect("胶囊缺矩形");
+            let at = (
+                ((rect.x0 + rect.x1) / 2.) as f32,
+                ((rect.y0 + rect.y1) / 2.) as f32,
+            );
+            h.ctx.input.pointer = Some(at);
+            h.frame();
+            // 悬停卡片按真实时钟延迟打开，需跨过阈值再推进两帧。
+            std::thread::sleep(std::time::Duration::from_millis(620));
+            for _ in 0..2 {
+                h.ctx.input.pointer = Some(at);
+                h.frame();
+            }
+            assert!(
+                h.all_text().contains("缓存命中率"),
+                "{name}: 悬停后应展开本轮用量明细"
+            );
+            let detail = h
+                .nodes()
+                .into_iter()
+                .find(|n| n.role() == Role::Meter)
+                .and_then(|n| n.description().map(str::to_owned))
+                .unwrap_or_default();
+            assert!(
+                detail.contains("缓存命中率") && detail.contains("上下文 45000/200000"),
+                "{name}: 本轮用量描述缺明细：{detail}"
+            );
+            h.assert_fits(842.);
+            h.snapshot(&dir.join(format!("b1-capsule-{name}.png")));
+        }
     }
 }

@@ -19,6 +19,20 @@ function activity() {
   lastActivity = now
   send('activity')
 }
+// 思考摘录只报最近一段文本给当前轮的状态行，节流上报；不写历史，也不拼进回答。
+const EXCERPT_MAX = 120
+let excerpt = [], excerptAt = -Infinity
+function thinkingExcerpt(delta) {
+  if (typeof delta !== 'string' || !delta) return
+  for (const char of delta) excerpt.push(char)
+  if (excerpt.length > EXCERPT_MAX) excerpt = excerpt.slice(-EXCERPT_MAX)
+  const now = performance.now()
+  if (now - excerptAt < 500) return
+  excerptAt = now
+  const text = excerpt.join('').replace(/\s+/g, ' ').trim()
+  if (text) send('thinking_excerpt', text)
+}
+const clearExcerpt = () => { excerpt = []; excerptAt = -Infinity }
 const controller = new AbortController()
 const { ask, reply } = approvals(controller.signal, send)
 let answered = false
@@ -78,9 +92,17 @@ function first(id, status) {
   seen.add(key)
   return true
 }
-function tool(id, name, status) {
+// 耗时只接受真实给出的毫秒数：不足 1 秒显示毫秒，否则保留一位小数；缺失时不拼空段。
+function elapsed(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ''
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`
+}
+function tool(id, name, status, durationMs) {
   // 同一次调用的进度会重复上报；不透传参数、路径、结果或 SDK 自由文本。
-  if (typeof name === 'string' && /^[\w.-]{1,128}$/.test(name) && first(id, status)) send('tool', `${name} · ${status}`)
+  if (typeof name === 'string' && /^[\w.-]{1,128}$/.test(name) && first(id, status)) {
+    const took = elapsed(durationMs)
+    send('tool', `${name} · ${status}${took ? ` · ${took}` : ''}`)
+  }
 }
 async function config(path, reviver) {
   try {
@@ -340,6 +362,18 @@ function piFailure(message = '') {
   if (/UND_ERR_SOCKET|ECONNRESET|fetch failed/i.test(message)) return '模型服务连接中断'
   return 'Pi 请求失败，请检查模型配置和网络'
 }
+// 压缩摘要只来自 Pi 的运行输出，按 UTF-8 16 KiB 截断，仅用于当前轮的内存展示。
+const COMPACTION_SUMMARY_MAX = 16 * 1024
+function compactionSummary(text) {
+  if (typeof text !== 'string') return ''
+  const trimmed = text.trim()
+  if (!trimmed) return ''
+  const bytes = Buffer.from(trimmed, 'utf8')
+  if (bytes.length <= COMPACTION_SUMMARY_MAX) return trimmed
+  let end = COMPACTION_SUMMARY_MAX
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--
+  return bytes.subarray(0, end).toString('utf8')
+}
 async function pi(prompt, model, effort, request) {
   const { images, tools, sandbox, resume } = request
   const agent = findAgent(request, 'pi')
@@ -391,15 +425,24 @@ async function pi(prompt, model, effort, request) {
     }
     if (event.type === 'turn_start') send('step', '已开始本轮请求')
     if (event.type === 'compaction_start') send('step', '正在压缩上下文')
-    if (event.type === 'compaction_end') send('step', event.result ? '上下文压缩完成' : '上下文压缩未完成')
+    if (event.type === 'compaction_end') {
+      send('step', event.result ? '上下文压缩完成' : '上下文压缩未完成')
+      // 只转发 result.summary，不泄露其他压缩元数据或失败信息。
+      const summary = compactionSummary(event.result?.summary)
+      if (summary) send('compaction_summary', summary)
+    }
     // Pi 在审批之前就发送 start，此时工具还没有执行。
     if (tools && event.type === 'tool_execution_start') tool(event.toolCallId, event.toolName, '准备调用')
     if (event.type === 'tool_execution_update' || event.type === 'summarization_retry_scheduled') activity()
     if (event.type === 'message_update') {
       const part = event.assistantMessageEvent
       if (part?.type === 'thinking_delta' || part?.type === 'toolcall_delta') activity()
+      if (part?.type === 'thinking_delta') thinkingExcerpt(part.delta)
       if (part?.type === 'thinking_start') send('thinking', '开始思考')
-      if (part?.type === 'thinking_end') send('thinking', '思考结束')
+      if (part?.type === 'thinking_end') {
+        send('thinking', '思考结束')
+        clearExcerpt()
+      }
       if (part?.type === 'text_delta') delta(part.delta)
     }
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
@@ -414,7 +457,7 @@ async function pi(prompt, model, effort, request) {
       }
     }
     if (tools && event.type === 'tool_execution_end') {
-      tool(event.toolCallId, event.toolName, event.durationMs === undefined ? '未执行' : event.isError ? '失败' : '已完成')
+      tool(event.toolCallId, event.toolName, event.durationMs === undefined ? '未执行' : event.isError ? '失败' : '已完成', event.durationMs)
     }
     if (event.type === 'agent_settled' && !settled) {
       settled = true
@@ -975,7 +1018,7 @@ async function runRequest(line) {
     discovery = action === 'list_models'
     // 对话由桌面端按空闲时间兜底，只有模型发现使用固定时限。
     if (discovery) {
-      timeout = setTimeout(() => controller.abort(), 12000)
+      timeout = setTimeout(() => controller.abort(new BridgeError('模型列表读取超时')), 12000)
       const models = await listModels(provider, request)
       controller.signal.throwIfAborted()
       for (const id of models) send('model', id)
@@ -997,7 +1040,9 @@ async function runRequest(line) {
     const reason = e instanceof BridgeError ? e.message
       : discovery ? '无法读取本机 Agent 模型列表，请手动输入'
         : '本机 Agent 调用失败，请检查本机 CLI、配置、API Key 及网络'
-    send('error', controller.signal.aborted ? (discovery ? '模型列表读取超时' : '请求已取消') : reason)
+    // 只有定时器带专属 reason，用户取消仍是默认 AbortError，避免把主动取消误报成超时。
+    const abortedReason = controller.signal.reason instanceof BridgeError ? controller.signal.reason.message : '请求已取消'
+    send('error', controller.signal.aborted ? abortedReason : reason)
     process.exitCode = 1
   } finally {
     clearTimeout(timeout)

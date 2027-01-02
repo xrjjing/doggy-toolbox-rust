@@ -215,6 +215,39 @@ impl Row {
     }
 }
 
+/// 单条请求的结果：内部轮次按持久化结束状态判定，外部日志缺少可靠结束语义时为 `None`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Success,
+    Cancelled,
+    Failed,
+}
+
+pub(crate) fn outcome_label(outcome: Option<Outcome>) -> &'static str {
+    match outcome {
+        Some(Outcome::Success) => "成功",
+        Some(Outcome::Cancelled) => "已取消",
+        Some(Outcome::Failed) => "失败",
+        None => "未提供",
+    }
+}
+
+/// 不从耗时或缺失字段猜测结果：无错误为完成，显式停止/取消或未收到完成信号为取消，其余为失败。
+pub(crate) fn turn_outcome(error: &str) -> Outcome {
+    let error = error.trim();
+    if error.is_empty() {
+        Outcome::Success
+    } else if error == "已停止生成"
+        || error == "生成中断，未收到完成信号"
+        || error.contains("已取消")
+    {
+        Outcome::Cancelled
+    } else {
+        Outcome::Failed
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Totals {
     pub rows: usize,
@@ -229,6 +262,9 @@ pub(crate) struct Totals {
     pub requests: u64,
     /// 提供了请求数的记录数。
     pub requests_known: usize,
+    pub success: usize,
+    pub cancelled: usize,
+    pub failed: usize,
 }
 impl Totals {
     pub(crate) fn total(&self) -> u64 {
@@ -251,6 +287,19 @@ impl Totals {
     pub(crate) fn cache_hit(&self) -> Option<f64> {
         let prompt = self.prompt();
         (prompt > 0).then(|| self.read as f64 / prompt as f64)
+    }
+    /// 已知终态条数；状态未知的记录不计入成功率分母。
+    pub(crate) fn known_outcomes(&self) -> usize {
+        self.success
+            .saturating_add(self.cancelled)
+            .saturating_add(self.failed)
+    }
+    pub(crate) fn unknown_outcomes(&self) -> usize {
+        self.rows.saturating_sub(self.known_outcomes())
+    }
+    pub(crate) fn success_rate(&self) -> Option<f64> {
+        let known = self.known_outcomes();
+        (known > 0).then(|| self.success as f64 / known as f64)
     }
 }
 
@@ -420,6 +469,29 @@ pub(crate) struct Snapshot {
     pub recent: Vec<u32>,
 }
 
+impl Snapshot {
+    /// 请求日志浮窗文本：按明细排序复用 `recent` 下标和原始 Row，不另复制整份记录。
+    pub(crate) fn log_text(&self, external: &[Row], internal: &[Row], oldest_first: bool) -> String {
+        let mut text = String::from(LOG_HEADER);
+        let push = |idx: u32, text: &mut String| {
+            if let Some(row) = row_at(external, internal, idx) {
+                text.push('\n');
+                text.push_str(&log_line(row));
+            }
+        };
+        if oldest_first {
+            for &idx in self.recent.iter().rev() {
+                push(idx, &mut text);
+            }
+        } else {
+            for &idx in &self.recent {
+                push(idx, &mut text);
+            }
+        }
+        text
+    }
+}
+
 /// 数据中出现的筛选选项；只在数据变化时随聚合结果一起返回，避免 UI 线程扫描大列表。
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Options {
@@ -444,6 +516,12 @@ fn add_row(totals: &mut Totals, row: &Row) {
     if let Some(requests) = row.requests {
         totals.requests = totals.requests.saturating_add(requests);
         totals.requests_known += 1;
+    }
+    match row.outcome {
+        Some(Outcome::Success) => totals.success += 1,
+        Some(Outcome::Cancelled) => totals.cancelled += 1,
+        Some(Outcome::Failed) => totals.failed += 1,
+        None => {}
     }
 }
 
@@ -824,7 +902,26 @@ pub(crate) fn collect_filtered(
 }
 
 pub(crate) const CSV_HEADER: &str =
-    "时间,时间戳,来源,智能体,模型,项目,净输入,缓存读取,缓存写入,输出,总Token,请求数,费用USD";
+    "时间,时间戳,来源,智能体,模型,项目,净输入,缓存读取,缓存写入,输出,总Token,请求数,费用USD,总耗时ms,状态";
+
+/// 请求日志浮窗表头；只展示既有 Row 的安全字段，不含命令、完整路径或会话内容。
+pub(crate) const LOG_HEADER: &str = "时间|来源|智能体|模型|状态|Token|耗时";
+
+pub(crate) fn log_line(row: &Row) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        format_time(row.ts),
+        source_label(row.local),
+        agent_label(&row.agent),
+        model_label(&row.model),
+        outcome_label(row.outcome),
+        count(row.total()),
+        match row.elapsed_ms {
+            Some(ms) => format!("{:.1}s", ms as f64 / 1000.),
+            None => "—".into(),
+        }
+    )
+}
 
 /// 防表格公式注入：字符串以 = + - @ 或控制空白开头时前置单引号，再做 CSV 引号转义。
 fn csv_cell(value: &str) -> String {
@@ -845,7 +942,7 @@ pub(crate) fn csv_line(row: &Row) -> String {
     let mut line = String::new();
     let _ = write!(
         line,
-        "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         format_time(row.ts),
         row.ts,
         csv_cell(source_label(row.local)),
@@ -862,6 +959,8 @@ pub(crate) fn csv_line(row: &Row) -> String {
             .filter(|c| c.is_finite())
             .map(|c| format!("{c:.6}"))
             .unwrap_or_default(),
+        row.elapsed_ms.map(|v| v.to_string()).unwrap_or_default(),
+        row.outcome.map(|outcome| outcome_label(Some(outcome))).unwrap_or_default(),
     );
     line
 }

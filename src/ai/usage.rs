@@ -1,6 +1,6 @@
 //! 对话内部用量记录：从历史轮次的既有 metrics 生成统计行，旧数据缺字段时如实留空。
 use super::{Assistant, Chat, Turn};
-use super::dashboard::Row;
+use super::dashboard::{Row, turn_outcome};
 use std::path::Path;
 
 /// 只保留工作目录末级目录名，避免完整路径进入用量统计。
@@ -49,6 +49,10 @@ fn row_for(chat: &Chat, turn: &Turn) -> Option<Row> {
         write,
         cost: metrics.cost,
         requests: metrics.requests,
+        // 旧记录或未计时轮次为 0，按缺失留空而不写 0。
+        elapsed_ms: (turn.elapsed_ms > 0).then_some(turn.elapsed_ms),
+        // 内部轮次按持久化的 error 标记判三态；不从耗时或缺失字段推测结果。
+        outcome: Some(turn_outcome(&turn.error)),
         local: true,
     })
 }
@@ -97,6 +101,7 @@ mod tests {
                     provider: "claude".into(),
                     model: "claude-sonnet-4-6".into(),
                     metrics: Some(metrics(Some(1000), Some(200), Some(300), Some(50))),
+                    elapsed_ms: 1500,
                     ..Default::default()
                 },
                 Turn {
@@ -148,6 +153,7 @@ mod tests {
         assert_eq!(rows[0].write, 50);
         assert_eq!(rows[0].cost, None);
         assert_eq!(rows[0].requests, None);
+        assert_eq!(rows[0].elapsed_ms, Some(1500));
         assert!(rows[0].local);
         assert_eq!(rows[1].ts, 1_700_000_000);
         assert_eq!(rows[1].agent, "codex");
@@ -159,7 +165,78 @@ mod tests {
         assert_eq!(rows[1].write, 20);
         assert_eq!(rows[1].cost, Some(0.002));
         assert_eq!(rows[1].requests, Some(1));
+        assert_eq!(rows[1].elapsed_ms, None);
         assert!(rows[1].local);
+    }
+
+    #[test]
+    fn usage_rows_classify_internal_turns_and_keep_external_status_unknown() {
+        use super::super::dashboard::{Outcome, Row};
+
+        let chat = Chat {
+            title: "会话".into(),
+            turns: vec![
+                Turn {
+                    question: "成功".into(),
+                    answer: "答".into(),
+                    provider: "pi".into(),
+                    metrics: Some(metrics(Some(100), Some(20), None, None)),
+                    elapsed_ms: 1200,
+                    error: String::new(),
+                    ..Default::default()
+                },
+                Turn {
+                    question: "停止".into(),
+                    answer: "半截".into(),
+                    provider: "pi".into(),
+                    metrics: Some(metrics(Some(80), Some(10), None, None)),
+                    elapsed_ms: 600,
+                    error: "已停止生成".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    question: "取消".into(),
+                    provider: "pi".into(),
+                    metrics: Some(metrics(Some(30), None, None, None)),
+                    elapsed_ms: 100,
+                    error: "请求已取消".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    question: "中断".into(),
+                    provider: "pi".into(),
+                    metrics: Some(metrics(Some(10), None, None, None)),
+                    error: "生成中断，未收到完成信号".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    question: "失败".into(),
+                    provider: "pi".into(),
+                    metrics: Some(metrics(Some(20), None, None, None)),
+                    elapsed_ms: 300,
+                    error: "本机 CLI 调用失败".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let assistant = Assistant {
+            history: vec![chat],
+            ..Default::default()
+        };
+        let rows = assistant.usage_rows();
+        let outcomes: Vec<_> = rows.iter().map(|row| row.outcome).collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                Some(Outcome::Success),
+                Some(Outcome::Cancelled),
+                Some(Outcome::Cancelled),
+                Some(Outcome::Cancelled),
+                Some(Outcome::Failed),
+            ]
+        );
+        assert_eq!(Row::default().outcome, None, "外部日志缺少可靠结束语义时保持未知");
     }
 
     #[test]
@@ -193,6 +270,7 @@ mod tests {
         assert_eq!(rows[0].write, 10);
         assert_eq!(rows[0].cost, None);
         assert_eq!(rows[0].requests, None);
+        assert_eq!(rows[0].elapsed_ms, None);
     }
 
     #[test]

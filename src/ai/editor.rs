@@ -11,6 +11,11 @@ use std::{ops::Range, rc::Rc};
 /// 传给 `App::paint` 的标识；当前同一时刻只有一个输入区可见。
 pub(super) const TAG: u32 = 0x4149_4544;
 const MAX_ROWS: usize = 6;
+/// 展开编辑时按窗口高度给输入卡留出的总高度比例与输入区外固定控件高度估算。
+const EXPANDED_CARD_RATIO: f32 = 0.66;
+const CHROME_HEIGHT: f32 = 108.0;
+const FIND_BAR_HEIGHT: f32 = 38.0;
+const FIND_REPLACE_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
 const UNDO_LIMIT: usize = 100;
 const QUOTE_INDENT: f32 = 15.0;
@@ -18,7 +23,7 @@ const QUOTE_BAR: f32 = 3.0;
 const CODE_INDENT: f32 = 9.0;
 
 /// 编辑器会处理的编辑键，与 cpui 文本输入框的编辑键集合一致（不含 Escape）。
-const EDIT_KEYS: [Key; 16] = [
+const EDIT_KEYS: [Key; 17] = [
     Key::Left,
     Key::Right,
     Key::Up,
@@ -35,6 +40,7 @@ const EDIT_KEYS: [Key; 16] = [
     Key::Undo,
     Key::Redo,
     Key::Enter,
+    Key::Tab,
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,6 +166,8 @@ struct PaintModel {
     scroll_row: usize,
     shown_rows: usize,
     selections: Vec<SelectRect>,
+    find_highlights: Vec<SelectRect>,
+    find_current: Vec<SelectRect>,
     caret: Option<Caret>,
     placeholder: Option<String>,
     body_font: Font,
@@ -169,14 +177,37 @@ struct PaintModel {
     code_bg: Color,
     divider_color: Color,
     selection_color: Color,
+    find_match_color: Color,
+    find_current_color: Color,
     preedit_color: Color,
     caret_color: Color,
     placeholder_color: Color,
 }
 
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    replace_open: bool,
+    query: String,
+    replacement: String,
+    current: usize,
+    matches: Vec<Range<usize>>,
+    last_query: String,
+    last_draft: Option<(u64, usize)>,
+    focus_find: bool,
+    focus_editor: bool,
+}
+
 #[derive(Clone)]
 struct Snapshot {
     text: String,
+    selection: Selection,
+}
+
+// 输入历史浏览状态：记住进入浏览前的草稿与选区，越过最新一条时还原。
+struct Recall {
+    index: usize,
+    draft: String,
     selection: Selection,
 }
 
@@ -336,9 +367,13 @@ pub(super) struct Editor {
     redo: Vec<Snapshot>,
     /// 连续文本输入的上次落点；落点一致时合并为一步撤销。
     typing_end: Option<usize>,
+    recall: Option<Recall>,
     scroll_row: usize,
     focused: bool,
     preedit_seen: (String, Option<Range<usize>>),
+    find: FindState,
+    expanded: bool,
+    scroll_to_selection: bool,
     paint: Option<PaintModel>,
     cache: LayoutCache,
 }
@@ -361,6 +396,240 @@ impl Editor {
         self.scroll_row
     }
 
+    #[cfg(test)]
+    pub(super) fn focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(super) fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    /// 把光标放到 `at`（按草稿长度收紧），用于恢复会话落库的光标位置。
+    pub(super) fn set_caret(&mut self, at: usize) {
+        self.selection = Selection::at(at.min(self.seen.len()));
+        self.scroll_to_selection = true;
+    }
+
+    /// 在光标处插入外部文本（不替换已有选区），并入撤销记录，返回插入起点。
+    pub(super) fn insert_snippet(&mut self, draft: &mut String, text: &str) -> usize {
+        let at = self.selection.caret;
+        self.selection = Selection::at(at);
+        if self.insert(draft, text, EditKind::Other) {
+            // 立刻对齐 seen，否则下一帧 sync 会把这次插入当成外部改写并清掉撤销记录。
+            self.seen.clear();
+            self.seen.push_str(draft);
+        }
+        at
+    }
+
+    pub(super) fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub(super) fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
+    pub(super) fn find_open(&self) -> bool {
+        self.find.open
+    }
+
+    pub(super) fn find_replace_open(&self) -> bool {
+        self.find.replace_open
+    }
+
+    pub(super) fn find_query(&self) -> &str {
+        &self.find.query
+    }
+
+    pub(super) fn find_query_mut(&mut self) -> &mut String {
+        &mut self.find.query
+    }
+
+    pub(super) fn replace_query_mut(&mut self) -> &mut String {
+        &mut self.find.replacement
+    }
+
+    pub(super) fn open_find(&mut self, replace: bool) {
+        self.find.open = true;
+        if replace {
+            self.find.replace_open = true;
+        }
+        self.find.focus_find = true;
+    }
+
+    pub(super) fn close_find(&mut self) {
+        self.find.open = false;
+        self.find.focus_find = false;
+        self.find.focus_editor = true;
+    }
+
+    pub(super) fn toggle_replace(&mut self) {
+        self.find.replace_open = !self.find.replace_open;
+    }
+
+    pub(super) fn take_find_focus(&mut self) -> bool {
+        std::mem::take(&mut self.find.focus_find)
+    }
+
+    pub(super) fn take_editor_focus(&mut self) -> bool {
+        std::mem::take(&mut self.find.focus_editor)
+    }
+
+    /// 草稿或查找词变化时重算命中；返回查找词是否变化。
+    fn refresh_find(&mut self, draft: &str) -> bool {
+        let key = (content_hash(draft), draft.len());
+        let query_changed = self.find.last_query != self.find.query;
+        if !query_changed && self.find.last_draft == Some(key) {
+            return false;
+        }
+        self.find.matches = find_matches(draft, &self.find.query);
+        self.find.last_query.clone_from(&self.find.query);
+        self.find.last_draft = Some(key);
+        if query_changed || self.find.matches.is_empty() {
+            self.find.current = 0;
+        } else {
+            self.find.current = self.find.current.min(self.find.matches.len() - 1);
+        }
+        query_changed
+    }
+
+    fn select_current_match(&mut self, scroll: bool) {
+        let Some(range) = self.find.matches.get(self.find.current).cloned() else {
+            return;
+        };
+        self.selection = Selection { anchor: range.start, caret: range.end };
+        self.preferred_x = None;
+        self.typing_end = None;
+        self.scroll_to_selection |= scroll;
+    }
+
+    /// 查找词输入后调用：立即更新命中计数，并把选区移到第一个命中。
+    pub(super) fn find_query_edited(&mut self, draft: &str) {
+        let query_changed = self.refresh_find(draft);
+        if query_changed && !self.find.matches.is_empty() {
+            self.select_current_match(true);
+        }
+    }
+
+    pub(super) fn find_summary(&mut self, draft: &str) -> (usize, usize, bool) {
+        self.refresh_find(draft);
+        let total = self.find.matches.len();
+        let current = if total == 0 { 0 } else { self.find.current.min(total - 1) + 1 };
+        let no_results = !self.find.query.is_empty() && total == 0;
+        (current, total, no_results)
+    }
+
+    pub(super) fn find_step(&mut self, draft: &str, forward: bool) {
+        self.refresh_find(draft);
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let len = self.find.matches.len();
+        self.find.current = if forward { (self.find.current + 1) % len } else { (self.find.current + len - 1) % len };
+        self.select_current_match(true);
+    }
+
+    /// 历史操作后重新计算命中，选区使用历史快照，不重新选中当前命中。
+    fn refresh_find_after_history(&mut self, draft: &str) {
+        self.find.matches = find_matches(draft, &self.find.query);
+        self.find.last_query.clone_from(&self.find.query);
+        self.find.last_draft = Some((content_hash(draft), draft.len()));
+        self.find.current = if self.find.matches.is_empty() {
+            0
+        } else {
+            self.find.current.min(self.find.matches.len() - 1)
+        };
+        self.seen.clear();
+        self.seen.push_str(draft);
+    }
+
+    pub(super) fn find_undo(&mut self, draft: &mut String) -> bool {
+        if !self.undo(draft) {
+            return false;
+        }
+        self.refresh_find_after_history(draft);
+        self.scroll_to_selection = true;
+        true
+    }
+
+    pub(super) fn find_redo(&mut self, draft: &mut String) -> bool {
+        if !self.redo(draft) {
+            return false;
+        }
+        self.refresh_find_after_history(draft);
+        self.scroll_to_selection = true;
+        true
+    }
+
+    pub(super) fn replace_current(&mut self, draft: &mut String) -> bool {
+        self.refresh_find(draft);
+        if self.find.query.is_empty() || self.find.matches.is_empty() {
+            return false;
+        }
+        let current = self.find.current.min(self.find.matches.len() - 1);
+        let range = self.find.matches[current].clone();
+        self.selection = Selection { anchor: range.start, caret: range.end };
+        self.push_undo(draft);
+        let replacement = self.find.replacement.clone();
+        let replaced_end = range.start + replacement.len();
+        draft.replace_range(range, &replacement);
+        self.find.matches = find_matches(draft, &self.find.query);
+        self.find.last_query.clone_from(&self.find.query);
+        self.find.last_draft = Some((content_hash(draft), draft.len()));
+        self.typing_end = None;
+        self.preferred_x = None;
+        if self.find.matches.is_empty() {
+            self.find.current = 0;
+            self.selection.collapse(replaced_end.min(draft.len()));
+        } else {
+            self.find.current = self
+                .find
+                .matches
+                .iter()
+                .position(|m| m.start >= replaced_end)
+                .unwrap_or(0);
+            self.select_current_match(true);
+        }
+        self.seen.clear();
+        self.seen.push_str(draft);
+        true
+    }
+
+    pub(super) fn replace_all(&mut self, draft: &mut String) -> bool {
+        self.refresh_find(draft);
+        if self.find.query.is_empty() || self.find.matches.is_empty() {
+            return false;
+        }
+        let matches = self.find.matches.clone();
+        self.push_undo(draft);
+        let replacement = self.find.replacement.clone();
+        let mut out = String::with_capacity(draft.len());
+        let mut last = 0usize;
+        for range in &matches {
+            out.push_str(&draft[last..range.start]);
+            out.push_str(&replacement);
+            last = range.end.min(draft.len());
+        }
+        out.push_str(&draft[last..]);
+        *draft = out;
+        self.find.matches = find_matches(draft, &self.find.query);
+        self.find.last_query.clone_from(&self.find.query);
+        self.find.last_draft = Some((content_hash(draft), draft.len()));
+        self.find.current = 0;
+        self.typing_end = None;
+        self.preferred_x = None;
+        if self.find.matches.is_empty() {
+            self.selection.clamp(draft.len());
+        } else {
+            self.select_current_match(true);
+        }
+        self.seen.clear();
+        self.seen.push_str(draft);
+        true
+    }
+
     fn reset(&mut self, draft: &str, identity: (usize, Option<usize>, bool)) {
         self.identity = Some(identity);
         self.clear_history(draft);
@@ -375,9 +644,13 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.typing_end = None;
+        self.recall = None;
         self.scroll_row = 0;
         self.focused = false;
         self.preedit_seen = (String::new(), None);
+        self.find = FindState::default();
+        self.expanded = false;
+        self.scroll_to_selection = false;
     }
 
     /// 输入区外的代码改写了草稿（清空、撤回排队消息、切换草稿）时对齐到末尾。
@@ -397,18 +670,40 @@ impl Editor {
         self.cache.layout(draft, selection, composing, width, &theme, ui.font_system())
     }
 
+    fn max_rows(&self, row_height: f32, window_height: f32) -> usize {
+        if !self.expanded {
+            return MAX_ROWS;
+        }
+        let row_height = row_height.max(1.0);
+        let mut chrome = CHROME_HEIGHT;
+        if self.find.open {
+            chrome += FIND_BAR_HEIGHT;
+            if self.find.replace_open {
+                chrome += FIND_REPLACE_HEIGHT;
+            }
+        }
+        let target = (window_height * EXPANDED_CARD_RATIO - chrome).max(row_height * MAX_ROWS as f32);
+        ((target / row_height).floor() as usize).max(MAX_ROWS)
+    }
+
+    /// 会话切换或草稿被外部改写时重置编辑器状态；查找条渲染前也要先同步。
+    pub(super) fn sync(&mut self, draft: &str, identity: (usize, Option<usize>, bool)) {
+        if self.identity != Some(identity) {
+            self.reset(draft, identity);
+        } else if self.seen.as_str() != draft {
+            self.sync_external(draft);
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui<'_>,
         draft: &mut String,
         placeholder: &str,
         identity: (usize, Option<usize>, bool),
+        mut history: impl FnMut() -> Vec<String>,
     ) -> EditorResult {
-        if self.identity != Some(identity) {
-            self.reset(draft, identity);
-        } else if self.seen != *draft {
-            self.sync_external(draft);
-        }
+        self.sync(draft, identity);
         let theme = ui.theme();
         let width = ui.available_width().max(1.0);
         let (initial_preedit, initial_cursor) = {
@@ -419,7 +714,8 @@ impl Editor {
         let initial_composing =
             (self.focused && !initial_preedit.is_empty()).then_some((initial_preedit.as_str(), initial_cursor));
         let mut layout = self.layout(ui, draft, self.selection, initial_composing, width);
-        let shown_before = layout.rows.clamp(1, MAX_ROWS);
+        let max_rows = self.max_rows(layout.row_height, ui.window_size().1);
+        let shown_before = layout.rows.clamp(1, max_rows);
         let provisional_height = layout.row_height * shown_before as f32;
         let empty = draft.is_empty();
         let mut element = ui
@@ -495,8 +791,12 @@ impl Editor {
                 layout = self.layout(ui, draft, self.selection, None, width);
             }
             if !typed.is_empty() {
-                let kind = if pasted { EditKind::Other } else { EditKind::Typing };
-                if self.insert(draft, &typed, kind) {
+                let edited = if pasted {
+                    self.paste(draft, &typed)
+                } else {
+                    self.insert(draft, &typed, EditKind::Typing)
+                };
+                if edited {
                     changed = true;
                 }
             }
@@ -514,7 +814,12 @@ impl Editor {
                     (keys, input.shift, shift_enter)
                 };
                 for key in keys {
-                    let edit = self.apply_key(ui, draft, key, shift, shift_enter, &layout);
+                    let edit = self.apply_key(ui, draft, key, shift, shift_enter, &layout, &mut history);
+                    if key == Key::Tab {
+                        // Tab 在 cpui 里同时是焦点前进键：编辑区已消费它，就从本帧输入里取走，
+                        // 否则 after_layout 的同帧焦点移动会把光标挪出输入区。
+                        ui.take_key(Key::Tab);
+                    }
                     if edit.text {
                         changed = true;
                     }
@@ -528,7 +833,11 @@ impl Editor {
         }
         let composing = (focused && !preedit.is_empty()).then_some((preedit.as_str(), preedit_cursor.clone()));
         layout = self.layout(ui, draft, self.selection, composing, width);
-        let shown = layout.rows.clamp(1, MAX_ROWS);
+        if self.find.open {
+            self.refresh_find(draft);
+        }
+        let max_rows = self.max_rows(layout.row_height, ui.window_size().1);
+        let shown = layout.rows.clamp(1, max_rows);
         let max_scroll = layout.rows.saturating_sub(shown);
         let caret_point = if focused {
             let point = if !preedit.is_empty() {
@@ -538,6 +847,8 @@ impl Editor {
                 point_in(ui, &layout, self.selection.caret)
             };
             Some(point)
+        } else if self.find.open || self.scroll_to_selection {
+            Some(point_in(ui, &layout, self.selection.caret))
         } else {
             None
         };
@@ -552,13 +863,28 @@ impl Editor {
             }
             self.scroll_row = self.scroll_row.min(max_scroll);
         }
+        self.scroll_to_selection = false;
         let height_final = layout.row_height * shown as f32;
         let selection_rects = if preedit.is_empty() {
             selection_rects(&layout, self.selection, ui.font_system())
         } else {
             Vec::new()
         };
-        let caret = caret_point.map(|(row, x)| Caret { row, x });
+        let (find_highlights, find_current) = if self.find.open && !self.find.matches.is_empty() && preedit.is_empty() {
+            let mut rest = Vec::new();
+            let mut current = Vec::new();
+            for (index, range) in self.find.matches.iter().enumerate() {
+                if index == self.find.current {
+                    current = range_rects(&layout, range.clone(), ui.font_system());
+                } else {
+                    rest.extend(range_rects(&layout, range.clone(), ui.font_system()));
+                }
+            }
+            (rest, current)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let caret = if focused { caret_point.map(|(row, x)| Caret { row, x }) } else { None };
         let row_height = layout.row_height;
         let line_height = layout.line_height;
         let ascent = layout.ascent;
@@ -569,6 +895,8 @@ impl Editor {
             scroll_row: self.scroll_row,
             shown_rows: shown,
             selections: selection_rects,
+            find_highlights,
+            find_current,
             caret,
             placeholder: placeholder_model,
             body_font,
@@ -578,6 +906,8 @@ impl Editor {
             code_bg: code_background(&theme),
             divider_color: theme.border_strong,
             selection_color: theme.selection,
+            find_match_color: theme.accent.alpha(if theme.is_dark() { 0.24 } else { 0.18 }),
+            find_current_color: theme.accent.alpha(if theme.is_dark() { 0.52 } else { 0.42 }),
             preedit_color: theme.accent,
             caret_color: theme.foreground,
             placeholder_color: theme.muted_foreground,
@@ -607,6 +937,7 @@ impl Editor {
         shift: bool,
         shift_enter: bool,
         layout: &Layout,
+        history: &mut dyn FnMut() -> Vec<String>,
     ) -> KeyEdit {
         let range = self.selection.range();
         let mut edit = KeyEdit::default();
@@ -673,6 +1004,20 @@ impl Editor {
             }
             Key::Up | Key::Down => {
                 let (row, current_x) = point_in(ui, layout, self.selection.caret);
+                // 光标在草稿开头按 ↑ 回溯已发送问题；浏览中在末行按 ↓ 前进或还原原草稿，其余情况照常移动光标。
+                let recall = if range.is_empty() && key == Key::Up {
+                    self.selection.caret == 0
+                } else {
+                    range.is_empty() && self.recall.is_some() && row + 1 >= layout.rows
+                };
+                if recall {
+                    let entries = history();
+                    if self.recall_step(&entries, key == Key::Up, draft) {
+                        edit.text = true;
+                        edit.selection = true;
+                        return edit;
+                    }
+                }
                 let x = self.preferred_x.unwrap_or(current_x);
                 let target_row = if key == Key::Down {
                     if row + 1 >= layout.rows { row } else { row + 1 }
@@ -734,9 +1079,16 @@ impl Editor {
                 }
             }
             Key::Enter => {
-                if shift_enter && self.insert(draft, "\n", EditKind::Other) {
-                    edit.text = true;
+                // 普通 Enter 由输入区外层当作发送/排队取走，落到这里的换行键按 Markdown 上下文续写。
+                if shift_enter {
+                    let (range, text) = newline_edit(draft, &range);
+                    if self.splice(draft, range, &text, true) {
+                        edit.text = true;
+                    }
                 }
+            }
+            Key::Tab => {
+                edit = self.tab(draft, shift, &range, ui);
             }
             _ => {}
         }
@@ -750,6 +1102,56 @@ impl Editor {
         }
         self.redo.clear();
         self.typing_end = None;
+        self.recall = None;
+    }
+
+    // 浏览历史：↑ 更旧，↓ 更新；越过最新一条时还原进入前的草稿与光标。
+    fn recall_step(&mut self, entries: &[String], older: bool, draft: &mut String) -> bool {
+        if older {
+            match &mut self.recall {
+                None => {
+                    if entries.is_empty() {
+                        return false;
+                    }
+                    self.recall = Some(Recall {
+                        index: entries.len() - 1,
+                        draft: draft.clone(),
+                        selection: self.selection,
+                    });
+                }
+                Some(state) => {
+                    if state.index == 0 {
+                        return false;
+                    }
+                    state.index -= 1;
+                }
+            }
+        } else {
+            let Some(state) = &mut self.recall else {
+                return false;
+            };
+            if state.index + 1 < entries.len() {
+                state.index += 1;
+            } else {
+                let state = self.recall.take().unwrap();
+                *draft = state.draft;
+                self.selection = state.selection;
+                self.selection.clamp(draft.len());
+                self.preferred_x = None;
+                self.typing_end = None;
+                self.undo.clear();
+                self.redo.clear();
+                return true;
+            }
+        }
+        let index = self.recall.as_ref().unwrap().index;
+        *draft = entries[index].clone();
+        self.selection = Selection::at(0);
+        self.preferred_x = None;
+        self.typing_end = None;
+        self.undo.clear();
+        self.redo.clear();
+        true
     }
 
     fn insert(&mut self, draft: &mut String, text: &str, kind: EditKind) -> bool {
@@ -757,6 +1159,22 @@ impl Editor {
             return false;
         }
         let range = self.selection.range();
+        if kind == EditKind::Typing {
+            if let Some(pair) = single_pair(text) {
+                return self.insert_pair(draft, pair, &range);
+            }
+            if range.is_empty()
+                && is_pair_closer(text)
+                && draft[range.start..].starts_with(text)
+            {
+                // 闭合键与后一个字符配对时只移过光标，不重复插入。
+                let caret = range.start + text.len();
+                self.selection = Selection::at(caret);
+                self.preferred_x = None;
+                self.typing_end = Some(caret);
+                return true;
+            }
+        }
         let join = kind == EditKind::Typing && range.is_empty() && self.typing_end == Some(range.start);
         if !join {
             self.push_undo(draft);
@@ -766,6 +1184,134 @@ impl Editor {
         self.selection = Selection::at(caret);
         self.preferred_x = None;
         self.typing_end = (kind == EditKind::Typing).then_some(caret);
+        true
+    }
+
+    // 空选区时补全一对并停在中间；有选区时把选中文本包进配对符号。
+    fn insert_pair(&mut self, draft: &mut String, (open, close): (char, char), range: &Range<usize>) -> bool {
+        if !range.is_empty() {
+            let selected = draft[range.clone()].to_owned();
+            self.push_undo(draft);
+            let mut replacement = String::with_capacity(open.len_utf8() + selected.len() + close.len_utf8());
+            replacement.push(open);
+            replacement.push_str(&selected);
+            replacement.push(close);
+            draft.replace_range(range.clone(), &replacement);
+            let start = range.start + open.len_utf8();
+            let end = start + selected.len();
+            self.selection = Selection { anchor: start, caret: end };
+            self.preferred_x = None;
+            self.typing_end = None;
+            return true;
+        }
+        let caret = range.start;
+        if open == close && draft[caret..].starts_with(close) {
+            // 同字符配对（引号、$）紧邻同字符时只移过光标，避免重复插入。
+            let after = caret + close.len_utf8();
+            self.selection = Selection::at(after);
+            self.preferred_x = None;
+            self.typing_end = Some(after);
+            return true;
+        }
+        let join = self.typing_end == Some(caret);
+        if !join {
+            self.push_undo(draft);
+        }
+        let mut pair = String::with_capacity(open.len_utf8() + close.len_utf8());
+        pair.push(open);
+        pair.push(close);
+        draft.replace_range(caret..caret, &pair);
+        let inside = caret + open.len_utf8();
+        self.selection = Selection::at(inside);
+        self.preferred_x = None;
+        self.typing_end = Some(inside);
+        true
+    }
+
+    // 用一段文本替换 `range`；`typing` 为真且起点与上次连续输入相接时并入同一步撤销，
+    // 换行与缩进也走这里，所以它们和前后打字同属一组撤销。
+    fn splice(&mut self, draft: &mut String, range: Range<usize>, text: &str, typing: bool) -> bool {
+        let join = typing && range.is_empty() && self.typing_end == Some(range.start);
+        if !join {
+            self.push_undo(draft);
+        }
+        draft.replace_range(range.clone(), text);
+        let caret = range.start + text.len();
+        self.selection = Selection::at(caret);
+        self.preferred_x = None;
+        self.typing_end = typing.then_some(caret);
+        true
+    }
+
+    // 粘贴：多行文本按光标所在行的列表/引用/围栏前缀对齐，单步撤销，不做自动配对。
+    fn paste(&mut self, draft: &mut String, text: &str) -> bool {
+        let range = self.selection.range();
+        let aligned = indent_pasted(draft, range.start, text);
+        self.splice(draft, range, &aligned, false)
+    }
+
+    // Tab：表格行内跳单元格，其余情况插入 4 空格缩进；Shift+Tab 回退一格或取消缩进。
+    fn tab(&mut self, draft: &mut String, shift: bool, range: &Range<usize>, ui: &Ui<'_>) -> KeyEdit {
+        let mut edit = KeyEdit::default();
+        match table_cell_step(draft, range, shift, ui) {
+            CellStep::Move(selection) => {
+                self.selection = selection;
+                self.preferred_x = None;
+                self.typing_end = None;
+                edit.selection = true;
+                return edit;
+            }
+            CellStep::Stay => return edit,
+            CellStep::Outside => {}
+        }
+        if !range.is_empty() {
+            edit.text = self.indent_lines(draft, range, !shift);
+            edit.selection = edit.text;
+        } else if shift {
+            edit.text = self.dedent_line(draft);
+        } else {
+            edit.text = self.splice(draft, range.start..range.start, INDENT, true);
+        }
+        edit
+    }
+
+    // 选区跨行时整行缩进（Tab）或取消缩进（Shift+Tab），缩进后仍选中这段文本。
+    fn indent_lines(&mut self, draft: &mut String, range: &Range<usize>, indent: bool) -> bool {
+        let block_start = line_bounds_at(draft, range.start).0;
+        let block_end = line_bounds_at(draft, range.end.saturating_sub(1).max(range.start)).1;
+        let block = &draft[block_start..block_end];
+        let mut text = String::with_capacity(block.len() + INDENT.len());
+        for (index, line) in block.split('\n').enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            if indent {
+                text.push_str(INDENT);
+                text.push_str(line);
+            } else {
+                text.push_str(&line[dedent_len(line)..]);
+            }
+        }
+        if text == block {
+            return false;
+        }
+        let len = text.len();
+        if !self.splice(draft, block_start..block_end, &text, true) {
+            return false;
+        }
+        self.selection = Selection { anchor: block_start, caret: block_start + len };
+        true
+    }
+
+    // 光标所在行取消一级缩进，光标保持在原文字符前。
+    fn dedent_line(&mut self, draft: &mut String) -> bool {
+        let caret = self.selection.caret;
+        let start = line_bounds_at(draft, caret).0;
+        let len = dedent_len(&draft[start..]);
+        if len == 0 || !self.splice(draft, start..start + len, "", true) {
+            return false;
+        }
+        self.selection = Selection::at(caret.saturating_sub(len).max(start));
         true
     }
 
@@ -808,6 +1354,7 @@ impl Editor {
         let Some(snapshot) = self.undo.pop() else {
             return false;
         };
+        self.recall = None;
         self.redo.push(Snapshot { text: draft.clone(), selection: self.selection });
         if self.redo.len() > UNDO_LIMIT {
             self.redo.remove(0);
@@ -823,6 +1370,7 @@ impl Editor {
         let Some(snapshot) = self.redo.pop() else {
             return false;
         };
+        self.recall = None;
         self.undo.push(Snapshot { text: draft.clone(), selection: self.selection });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
@@ -833,6 +1381,257 @@ impl Editor {
         self.typing_end = None;
         true
     }
+}
+
+const AUTO_PAIRS: [(char, char); 11] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('"', '"'),
+    ('\'', '\''),
+    ('$', '$'),
+    ('「', '」'),
+    ('『', '』'),
+    ('（', '）'),
+    ('【', '】'),
+    ('《', '》'),
+];
+
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+fn single_pair(text: &str) -> Option<(char, char)> {
+    let ch = single_char(text)?;
+    AUTO_PAIRS.iter().copied().find(|(open, _)| *open == ch)
+}
+
+fn is_pair_closer(text: &str) -> bool {
+    let Some(ch) = single_char(text) else {
+        return false;
+    };
+    AUTO_PAIRS.iter().any(|(_, close)| *close == ch)
+}
+
+/// 一级缩进宽度；Tab 输入与整行缩进都用它。
+const INDENT: &str = "    ";
+
+/// 一行在草稿中的范围（不含换行符）。
+fn line_bounds_at(draft: &str, at: usize) -> (usize, usize) {
+    let at = at.min(draft.len());
+    let start = draft[..at].rfind('\n').map_or(0, |index| index + 1);
+    let end = draft[at..].find('\n').map_or(draft.len(), |index| at + index);
+    (start, end)
+}
+
+fn leading_ws(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// 取消一级缩进时要从行首删掉的字节数：一个 Tab，或最多四个空格。
+fn dedent_len(line: &str) -> usize {
+    if line.starts_with('\t') {
+        return 1;
+    }
+    leading_ws(line).min(INDENT.len())
+}
+
+/// 列表项续写标记：有序列表序号加一，任务项回到未勾选；`advance` 为假时沿用原标记。
+fn list_marker_text(
+    draft: &str,
+    start: usize,
+    end: usize,
+    ordered: bool,
+    task: Option<bool>,
+    advance: bool,
+) -> String {
+    let raw = &draft[start..end];
+    let bullet = raw.chars().next().unwrap_or('-');
+    if task.is_some() {
+        return format!("{bullet} [ ] ");
+    }
+    if !ordered {
+        return format!("{bullet} ");
+    }
+    let digits: String = raw.chars().take_while(char::is_ascii_digit).collect();
+    let delimiter = raw[digits.len()..].chars().next().unwrap_or('.');
+    let number = digits.parse::<u64>().unwrap_or(1);
+    let number = if advance { number + 1 } else { number };
+    format!("{number}{delimiter} ")
+}
+
+/// 回车换行要替换的范围与新文本：列表/引用续写标记并保持缩进，空项删掉标记退出，
+/// 围栏内继承行首缩进，空行则补上闭合围栏。
+fn newline_edit(draft: &str, range: &Range<usize>) -> (Range<usize>, String) {
+    if !range.is_empty() {
+        return (range.clone(), "\n".to_owned());
+    }
+    let at = range.start;
+    let specs = classify_lines(draft);
+    let Some(index) = specs.iter().position(|spec| at >= spec.start && at <= spec.end) else {
+        return (at..at, "\n".to_owned());
+    };
+    let spec = specs[index];
+    let line = &draft[spec.start..spec.end];
+    let ws = leading_ws(line);
+    match spec.kind {
+        LineKind::Code => {
+            if line.trim().is_empty()
+                && let Some(fence) = specs[..index]
+                    .iter()
+                    .rev()
+                    .find(|spec| matches!(spec.kind, LineKind::CodeFenceOpen { .. }))
+            {
+                let fence_line = &draft[fence.start..fence.end];
+                let marker: String = fence_line
+                    .trim_start()
+                    .chars()
+                    .take_while(|&ch| ch == '`' || ch == '~')
+                    .collect();
+                let indent = &fence_line[..leading_ws(fence_line)];
+                return (spec.start..spec.end, format!("{indent}{marker}\n"));
+            }
+            let indent = &line[..ws];
+            (at..at, format!("\n{indent}"))
+        }
+        LineKind::Quote { content } => {
+            if draft[content..spec.end].trim().is_empty() {
+                return (spec.start..content, String::new());
+            }
+            let mut marker = draft[spec.start + ws..content].to_owned();
+            if !marker.ends_with(' ') {
+                marker.push(' ');
+            }
+            (at..at, format!("\n{}{marker}", &line[..ws]))
+        }
+        LineKind::List { marker_end, ordered, task } => {
+            let marker_start = spec.start + ws;
+            if draft[marker_end..spec.end].trim().is_empty() {
+                return (spec.start..marker_end, String::new());
+            }
+            let marker = list_marker_text(draft, marker_start, marker_end, ordered, task, true);
+            (at..at, format!("\n{}{marker}", &line[..ws]))
+        }
+        _ => (at..at, "\n".to_owned()),
+    }
+}
+
+/// 粘贴时新行要对齐的前缀：围栏内取行首缩进，引用与列表取续写标记，其余不加前缀。
+fn paste_prefix(draft: &str, at: usize) -> String {
+    let specs = classify_lines(draft);
+    let Some(spec) = specs.iter().find(|spec| at >= spec.start && at <= spec.end) else {
+        return String::new();
+    };
+    let line = &draft[spec.start..spec.end];
+    let ws = leading_ws(line);
+    match spec.kind {
+        LineKind::Code | LineKind::CodeFenceOpen { .. } => line[..ws].to_owned(),
+        LineKind::Quote { content } => {
+            let mut marker = draft[spec.start + ws..content].to_owned();
+            if !marker.ends_with(' ') {
+                marker.push(' ');
+            }
+            format!("{}{marker}", &line[..ws])
+        }
+        LineKind::List { marker_end, ordered, task } => {
+            let start = spec.start + ws;
+            let marker = list_marker_text(draft, start, marker_end, ordered, task, false);
+            format!("{}{marker}", &line[..ws])
+        }
+        _ => String::new(),
+    }
+}
+
+/// 多行粘贴按光标行前缀对齐，保留各行自身的相对缩进；单行粘贴原样插入。
+fn indent_pasted(draft: &str, at: usize, text: &str) -> String {
+    if !text.contains('\n') {
+        return text.to_owned();
+    }
+    let prefix = paste_prefix(draft, at);
+    let mut out = String::with_capacity(text.len() + prefix.len() * 4);
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(&prefix);
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn table_row_cells(draft: &str, spec: &LineSpec) -> Vec<Range<usize>> {
+    let Some((body_start, body_end)) = table_line_body(draft, spec) else {
+        return Vec::new();
+    };
+    parse_table_cells(draft, body_start, body_end)
+}
+
+/// 表格行内的 Tab 跳格结果。
+enum CellStep {
+    /// 光标不在表格行内。
+    Outside,
+    /// 在表格行内但无可跳单元格（表头首列回退、末行末列）。
+    Stay,
+    Move(Selection),
+}
+
+/// 表格行内的 Tab 跳格目标。
+fn table_cell_step(
+    draft: &str,
+    range: &Range<usize>,
+    back: bool,
+    ui: &Ui<'_>,
+) -> CellStep {
+    let theme = ui.theme();
+    let specs = classify_lines(draft);
+    let Some(line) = specs.iter().position(|spec| range.start >= spec.start && range.start <= spec.end)
+    else {
+        return CellStep::Outside;
+    };
+    let tables = find_tables(draft, &specs, ui.font_system(), theme.font_size, theme.font_size_sm);
+    let Some(table) = tables.iter().find(|table| table.lines.contains(&line)) else {
+        return CellStep::Outside;
+    };
+    let rows: Vec<usize> = table
+        .lines
+        .clone()
+        .filter(|&index| index != table.separator)
+        .collect();
+    // 光标停在分隔行时按表头处理，Tab 进入首行数据。
+    let wanted = if line == table.separator { table.separator + 1 } else { line };
+    let Some(current) = rows.iter().position(|&index| index == wanted) else {
+        return CellStep::Stay;
+    };
+    let cells = table_row_cells(draft, &specs[rows[current]]);
+    let column = cells
+        .iter()
+        .position(|cell| range.start <= cell.end)
+        .unwrap_or(cells.len().saturating_sub(1));
+    let (row, column) = if back {
+        match column.checked_sub(1) {
+            Some(column) => (current, column),
+            None => match current.checked_sub(1) {
+                Some(row) => (row, usize::MAX),
+                None => return CellStep::Stay,
+            },
+        }
+    } else if column + 1 < cells.len() {
+        (current, column + 1)
+    } else {
+        // shortcut: 末行末列的 Tab 不再新建一行，需要继续填表时手工补行。
+        (current + 1, 0)
+    };
+    let Some(cells) = rows.get(row).map(|&index| table_row_cells(draft, &specs[index])) else {
+        return CellStep::Stay;
+    };
+    let Some(cell) = cells.get(column.min(cells.len().saturating_sub(1))) else {
+        return CellStep::Stay;
+    };
+    CellStep::Move(Selection { anchor: cell.start, caret: cell.end })
 }
 
 fn point_in(ui: &Ui<'_>, layout: &Layout, pos: usize) -> (usize, f32) {
@@ -2161,6 +2960,70 @@ fn selection_rects(layout: &Layout, selection: Selection, fonts: &cpui::FontSyst
     rects
 }
 
+/// 查找命中高亮使用的范围矩形；与选区不同，不补零宽占位。
+fn range_rects(layout: &Layout, range: Range<usize>, fonts: &cpui::FontSystem) -> Vec<SelectRect> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    for atom in &layout.atoms {
+        if atom.preedit.is_some() || atom.src.end <= range.start || atom.src.start >= range.end {
+            continue;
+        }
+        let x = if atom.src.start >= range.start {
+            atom.x
+        } else {
+            let local = clamp_char_boundary(&atom.text, range.start.min(atom.src.end) - atom.src.start);
+            atom.x + fonts.caret_x(atom.font, &atom.text, TextDirection::Ltr, local)
+        };
+        let end_x = if atom.src.end <= range.end {
+            atom.x + atom.width
+        } else {
+            let local = clamp_char_boundary(&atom.text, range.end.min(atom.src.end) - atom.src.start);
+            atom.x + fonts.caret_x(atom.font, &atom.text, TextDirection::Ltr, local)
+        };
+        if end_x > x {
+            rects.push(SelectRect { row: atom.row, x, w: end_x - x });
+        }
+    }
+    rects
+}
+
+/// 大小写不敏感地在字符边界上找不重叠命中，返回源字符串字节范围。
+fn find_matches(draft: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() || draft.is_empty() {
+        return Vec::new();
+    }
+    let lowered_query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if lowered_query.is_empty() {
+        return Vec::new();
+    }
+    let mut chars: Vec<(char, usize, usize)> = Vec::new();
+    for (start, ch) in draft.char_indices() {
+        let end = start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            chars.push((lower, start, end));
+        }
+    }
+    let qlen = lowered_query.len();
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index + qlen <= chars.len() {
+        let hit = (0..qlen).all(|offset| chars[index + offset].0 == lowered_query[offset]);
+        let starts_char = index == 0 || chars[index - 1].1 != chars[index].1;
+        let ends_char = index + qlen == chars.len() || chars[index + qlen].1 != chars[index + qlen - 1].1;
+        if hit && starts_char && ends_char {
+            let start = chars[index].1;
+            let end = chars[index + qlen - 1].2;
+            out.push(start..end);
+            index += qlen;
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
 fn paint_model(paint: &PaintModel, frame: &mut Frame<'_>, rect: Rect) {
     if paint.layout.rows == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -2230,15 +3093,21 @@ fn paint_model(paint: &PaintModel, frame: &mut Frame<'_>, rect: Rect) {
                 );
             }
         }
-        for item in &paint.selections {
-            if !row_visible(item.row) {
-                continue;
-            }
-            let y = text_top(item.row);
-            let x = rect.x + item.x;
-            let right = (rect.x + rect.w).min(x + item.w);
-            if right > x {
-                frame.rect(Rect::new(x, y, right - x, paint.line_height), paint.selection_color);
+        for (items, color) in [
+            (&paint.find_highlights, paint.find_match_color),
+            (&paint.selections, paint.selection_color),
+            (&paint.find_current, paint.find_current_color),
+        ] {
+            for item in items {
+                if !row_visible(item.row) {
+                    continue;
+                }
+                let y = text_top(item.row);
+                let x = rect.x + item.x;
+                let right = (rect.x + rect.w).min(x + item.w);
+                if right > x {
+                    frame.rect(Rect::new(x, y, right - x, paint.line_height), color);
+                }
             }
         }
         for atom in &paint.layout.atoms {
@@ -2667,4 +3536,397 @@ mod tests {
     }
 
 
+    #[test]
+    fn find_matches_is_case_insensitive_and_respects_char_boundaries() {
+        let draft = "Alpha alpha ALPHA β大小写";
+        let hits = find_matches(draft, "alpha");
+        assert_eq!(hits.len(), 3);
+        let texts: Vec<&str> = hits.iter().map(|range| &draft[range.clone()]).collect();
+        assert_eq!(texts, ["Alpha", "alpha", "ALPHA"]);
+        assert!(hits.iter().all(|range| draft.is_char_boundary(range.start) && draft.is_char_boundary(range.end)));
+        let chinese = find_matches("中文测试中文", "中文");
+        assert_eq!(chinese, vec![0..6, 12..18]);
+        assert!(find_matches("中文 测试", "文测").is_empty());
+        assert_eq!(find_matches("中文测试", "文测"), vec![3..9], "相邻汉字命中范围必须落在字符边界上");
+        assert!(find_matches("abc", "").is_empty());
+        assert!(find_matches("abc", "zz").is_empty());
+    }
+
+    #[test]
+    fn find_step_wraps_and_moves_selection_to_current_match() {
+        let mut editor = Editor::default();
+        let draft = "one two one ONE";
+        editor.open_find(false);
+        editor.find_query_mut().push_str("one");
+        editor.find_query_edited(draft);
+        assert_eq!(editor.find_summary(draft), (1, 3, false));
+        assert_eq!(editor.selection(), Selection { anchor: 0, caret: 3 });
+        editor.find_step(draft, true);
+        assert_eq!(editor.find_summary(draft), (2, 3, false));
+        assert_eq!(editor.selection(), Selection { anchor: 8, caret: 11 });
+        editor.find_step(draft, true);
+        assert_eq!(editor.find_summary(draft), (3, 3, false));
+        assert_eq!(editor.selection(), Selection { anchor: 12, caret: 15 });
+        editor.find_step(draft, true);
+        assert_eq!(editor.find_summary(draft), (1, 3, false), "末尾下一个应回到首命中");
+        assert_eq!(editor.selection(), Selection { anchor: 0, caret: 3 });
+        editor.find_step(draft, false);
+        assert_eq!(editor.find_summary(draft), (3, 3, false), "首命中的上一个应回到末命中");
+        assert_eq!(editor.selection(), Selection { anchor: 12, caret: 15 });
+    }
+
+    #[test]
+    fn replace_current_advances_and_replace_all_undoes_in_one_step() {
+        let mut editor = Editor::default();
+        let mut draft = "foo foo foo".to_owned();
+        editor.open_find(true);
+        editor.find_query_mut().push_str("foo");
+        editor.replace_query_mut().push_str("bar");
+        editor.find_query_edited(&draft);
+        assert!(editor.replace_current(&mut draft));
+        assert_eq!(draft, "bar foo foo");
+        assert_eq!(editor.find_summary(&draft), (1, 2, false));
+        assert_eq!(editor.selection(), Selection { anchor: 4, caret: 7 });
+        assert!(editor.replace_current(&mut draft));
+        assert_eq!(draft, "bar bar foo");
+        assert!(editor.replace_current(&mut draft));
+        assert_eq!(draft, "bar bar bar");
+        assert_eq!(editor.find_summary(&draft), (0, 0, true));
+
+        let mut editor = Editor::default();
+        let mut draft = String::new();
+        assert!(editor.insert(&mut draft, "a x a x a", EditKind::Other));
+        editor.open_find(true);
+        editor.find_query_mut().push_str("a");
+        editor.replace_query_mut().push_str("b");
+        editor.find_query_edited(&draft);
+        assert!(editor.replace_all(&mut draft));
+        assert_eq!(draft, "b x b x b");
+        assert_eq!(editor.find_summary(&draft), (0, 0, true));
+        assert!(editor.find_undo(&mut draft));
+        assert_eq!(draft, "a x a x a", "全部替换必须一次撤销恢复");
+        assert_eq!(editor.find_summary(&draft), (1, 3, false));
+        assert!(editor.find_undo(&mut draft));
+        assert_eq!(draft, "", "替换撤销不能破坏替换前的其他撤销步骤");
+        assert!(editor.find_redo(&mut draft));
+        assert_eq!(draft, "a x a x a");
+    }
+
+    #[test]
+    fn empty_query_disables_replace_and_no_results_leaves_selection() {
+        let mut editor = Editor::default();
+        let mut draft = "abc".to_owned();
+        editor.selection = Selection::at(2);
+        editor.open_find(true);
+        editor.find_query_mut().push_str("zz");
+        editor.find_query_edited(&draft);
+        assert_eq!(editor.find_summary(&draft), (0, 0, true));
+        assert_eq!(editor.selection(), Selection::at(2), "无命中不应改变选区");
+        assert!(!editor.replace_current(&mut draft));
+        assert!(!editor.replace_all(&mut draft));
+        editor.find_query_mut().clear();
+        editor.find_query_edited(&draft);
+        assert_eq!(editor.find_summary(&draft), (0, 0, false));
+        assert!(!editor.replace_current(&mut draft));
+        assert!(!editor.replace_all(&mut draft));
+        assert_eq!(draft, "abc");
+    }
+
+    #[test]
+    fn expanded_row_count_grows_with_window_and_leaves_room_for_find_bars() {
+        let mut editor = Editor::default();
+        assert_eq!(editor.max_rows(20.0, 900.0), MAX_ROWS);
+        editor.toggle_expanded();
+        let expanded = editor.max_rows(20.0, 900.0);
+        assert!(expanded > MAX_ROWS, "展开后应放开行数上限: {expanded}");
+        assert!(editor.max_rows(20.0, 1200.0) > expanded, "窗口越高可见行越多");
+        editor.open_find(false);
+        let with_find = editor.max_rows(20.0, 900.0);
+        assert!(with_find < expanded, "查找条占高后编辑器行数应减少");
+        editor.toggle_replace();
+        assert!(editor.max_rows(20.0, 900.0) < with_find, "替换条再占一行");
+        editor.close_find();
+        editor.toggle_expanded();
+        assert_eq!(editor.max_rows(20.0, 900.0), MAX_ROWS, "收起恢复 6 行上限");
+    }
+
+    #[test]
+    fn history_recall_walks_entries_restores_draft_and_stops_on_typing() {
+        let mut editor = Editor::default();
+        let entries: Vec<String> = vec!["第一问".to_owned(), "第二问".to_owned()];
+        let mut draft = "草稿原文".to_owned();
+        editor.selection = Selection::at(0);
+        assert!(editor.recall_step(&entries, true, &mut draft));
+        assert_eq!(draft, "第二问");
+        assert_eq!(editor.selection, Selection::at(0));
+        assert!(editor.recall_step(&entries, true, &mut draft));
+        assert_eq!(draft, "第一问");
+        assert!(!editor.recall_step(&entries, true, &mut draft), "越过最旧一条保持不动");
+        assert_eq!(draft, "第一问");
+        assert!(editor.recall_step(&entries, false, &mut draft));
+        assert_eq!(draft, "第二问");
+        assert!(editor.recall_step(&entries, false, &mut draft));
+        assert_eq!(draft, "草稿原文");
+        assert_eq!(editor.selection, Selection::at(0));
+        assert!(!editor.recall_step(&entries, false, &mut draft), "未浏览时向下不回溯");
+        assert!(!editor.recall_step(&[], true, &mut draft));
+
+        assert!(editor.recall_step(&entries, true, &mut draft));
+        assert!(editor.insert(&mut draft, "改", EditKind::Typing));
+        assert!(editor.recall.is_none(), "一旦编辑就结束历史浏览");
+        assert_eq!(draft, "改第二问");
+    }
+
+    #[test]
+    fn auto_pair_inserts_pairs_skips_matched_closers_and_wraps_selection() {
+        let mut editor = Editor::default();
+        let mut draft = String::new();
+        assert!(editor.insert(&mut draft, "(", EditKind::Typing));
+        assert_eq!(draft, "()");
+        assert_eq!(editor.selection, Selection::at(1));
+        assert!(editor.insert(&mut draft, ")", EditKind::Typing));
+        assert_eq!(draft, "()", "已配对闭合键只移光标");
+        assert_eq!(editor.selection, Selection::at(2));
+        assert!(editor.insert(&mut draft, "[", EditKind::Typing));
+        assert_eq!(draft, "()[]");
+        assert_eq!(editor.selection, Selection::at(3));
+        assert!(editor.insert(&mut draft, "]", EditKind::Typing));
+        assert_eq!(draft, "()[]");
+        assert_eq!(editor.selection, Selection::at(4));
+
+        for (open, close, expected) in [
+            ("{", "}", "{}"),
+            ("\"", "\"", "\"\""),
+            ("'", "'", "''"),
+            ("$", "$", "$$"),
+            ("「", "」", "「」"),
+            ("『", "』", "『』"),
+            ("（", "）", "（）"),
+            ("【", "】", "【】"),
+            ("《", "》", "《》"),
+        ] {
+            let mut editor = Editor::default();
+            let mut draft = String::new();
+            assert!(editor.insert(&mut draft, open, EditKind::Typing), "{open}");
+            assert_eq!(draft, expected, "{open}");
+            assert_eq!(editor.selection, Selection::at(open.len()));
+            assert!(editor.insert(&mut draft, close, EditKind::Typing), "{close}");
+            assert_eq!(draft, expected, "闭合键 {close} 已匹配时不得重复插入");
+            assert_eq!(editor.selection, Selection::at(open.len() + close.len()));
+        }
+
+        // 选中文本时用配对符号包围，保留选区而不是覆盖。
+        let mut editor = Editor::default();
+        let mut draft = "hello".to_owned();
+        editor.selection = Selection { anchor: 0, caret: 5 };
+        assert!(editor.insert(&mut draft, "(", EditKind::Typing));
+        assert_eq!(draft, "(hello)");
+        assert_eq!(editor.selection, Selection { anchor: 1, caret: 6 });
+        assert!(editor.undo(&mut draft));
+        assert_eq!(draft, "hello");
+
+        // 连续输入与补全合并为一步撤销；粘贴不改写。
+        let mut editor = Editor::default();
+        let mut draft = String::new();
+        assert!(editor.insert(&mut draft, "a", EditKind::Typing));
+        assert!(editor.insert(&mut draft, "(", EditKind::Typing));
+        assert_eq!(draft, "a()");
+        assert!(editor.undo(&mut draft));
+        assert_eq!(draft, "", "补全与连续输入应合并为一步撤销");
+        assert!(editor.insert(&mut draft, "(x", EditKind::Other));
+        assert_eq!(draft, "(x");
+    }
+
+    // 换行编辑的纯函数形式：返回应用后的草稿与光标位置。
+    fn newline(draft: &str, at: usize) -> (String, usize) {
+        let (range, text) = newline_edit(draft, &(at..at));
+        let mut out = draft.to_owned();
+        out.replace_range(range.clone(), &text);
+        (out, range.start + text.len())
+    }
+
+    #[test]
+    fn newline_continues_list_markers_and_exits_an_empty_item() {
+        for (source, expected) in [
+            ("- 事项", "- 事项\n- "),
+            ("* 星号", "* 星号\n* "),
+            ("+ 加号", "+ 加号\n+ "),
+            ("1. 第一", "1. 第一\n2. "),
+            ("9) 第九", "9) 第九\n10) "),
+            ("  - 缩进项", "  - 缩进项\n  - "),
+            ("- [x] 已完成", "- [x] 已完成\n- [ ] "),
+        ] {
+            let (out, caret) = newline(source, source.len());
+            assert_eq!(out, expected, "{source}");
+            assert_eq!(caret, expected.len(), "{source}");
+        }
+        // 行中回车在光标处另起一项。
+        let (out, caret) = newline("- 项\n尾", 5);
+        assert_eq!(out, "- 项\n- \n尾");
+        assert_eq!(caret, 8);
+        // 空列表项回车删掉标记并退出列表。
+        let (out, caret) = newline("前言\n- ", 9);
+        assert_eq!(out, "前言\n");
+        assert_eq!(caret, 7);
+        let (out, _) = newline("- [ ] ", 6);
+        assert_eq!(out, "");
+        // 普通段落与标题不续写标记。
+        assert_eq!(newline("正文", 6), ("正文\n".to_owned(), 7));
+        assert_eq!(newline("# 标题", 8), ("# 标题\n".to_owned(), 9));
+    }
+
+    #[test]
+    fn newline_continues_quotes_and_exits_an_empty_quote() {
+        for (source, expected) in [
+            ("> 引用", "> 引用\n> "),
+            ("  > 缩进引用", "  > 缩进引用\n  > "),
+            (">无空格", ">无空格\n> "),
+        ] {
+            let (out, caret) = newline(source, source.len());
+            assert_eq!(out, expected, "{source}");
+            assert_eq!(caret, expected.len(), "{source}");
+        }
+        let (out, caret) = newline("> 引用\n>", 10);
+        assert_eq!(out, "> 引用\n");
+        assert_eq!(caret, 9);
+        let (out, _) = newline("> ", 2);
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn newline_keeps_fence_indent_and_closes_an_empty_fence_line() {
+        let draft = "```rust\n    let a = 1;";
+        let (out, caret) = newline(draft, draft.len());
+        assert_eq!(out, "```rust\n    let a = 1;\n    ", "围栏内回车继承行首缩进");
+        assert_eq!(caret, out.len());
+        let draft = "```\nx\n\n尾";
+        let (out, caret) = newline(draft, 6);
+        assert_eq!(out, "```\nx\n```\n\n尾", "空围栏行回车补闭合围栏并留下空行");
+        assert_eq!(caret, "```\nx\n```\n".len());
+        assert!(
+            matches!(classify_lines(&out).last().map(|spec| spec.kind), Some(LineKind::Normal)),
+            "闭合后围栏外恢复普通行"
+        );
+    }
+
+    #[test]
+    fn typing_newline_and_tab_join_one_undo_step() {
+        let mut editor = Editor::default();
+        let mut draft = "前".to_owned();
+        editor.selection = Selection::at(draft.len());
+        assert!(editor.insert(&mut draft, "后", EditKind::Typing));
+        let (range, text) = newline_edit(&draft, &(draft.len()..draft.len()));
+        assert!(editor.splice(&mut draft, range, &text, true));
+        assert_eq!(draft, "前后\n");
+        assert!(editor.undo(&mut draft));
+        assert_eq!(draft, "前", "回车与前面的连续输入合并为一步撤销");
+
+        let mut editor = Editor::default();
+        let mut draft = "- 项".to_owned();
+        editor.selection = Selection::at(draft.len());
+        let (range, text) = newline_edit(&draft, &(draft.len()..draft.len()));
+        assert!(editor.splice(&mut draft, range, &text, true));
+        assert_eq!(draft, "- 项\n- ");
+        assert!(editor.insert(&mut draft, "新", EditKind::Typing));
+        assert!(editor.undo(&mut draft));
+        assert_eq!(draft, "- 项", "列表续写与随后的打字同属一步撤销");
+    }
+
+    #[test]
+    fn paste_aligns_multiline_text_to_the_line_prefix_and_stays_one_undo_step() {
+        let mut editor = Editor::default();
+        let mut draft = "- 事项".to_owned();
+        editor.selection = Selection::at(draft.len());
+        assert!(editor.paste(&mut draft, "第一行\n  第二行\n\n第三行"));
+        assert_eq!(draft, "- 事项第一行\n-   第二行\n\n- 第三行", "后续行对齐列表标记并保留行内缩进");
+        assert_eq!(editor.selection, Selection::at(draft.len()), "粘贴后光标落在文本末尾");
+        assert!(editor.undo(&mut draft));
+        assert_eq!(draft, "- 事项", "多行粘贴是一步撤销");
+        // 单行粘贴原样插入，不触发自动配对。
+        assert!(editor.paste(&mut draft, "("));
+        assert_eq!(draft, "- 事项(");
+
+        let mut editor = Editor::default();
+        let mut draft = "> 引用".to_owned();
+        editor.selection = Selection::at(draft.len());
+        assert!(editor.paste(&mut draft, "甲\n乙"));
+        assert_eq!(draft, "> 引用甲\n> 乙");
+
+        let mut editor = Editor::default();
+        let mut draft = "```\n    x".to_owned();
+        editor.selection = Selection::at(draft.len());
+        assert!(editor.paste(&mut draft, "a\nb"));
+        assert_eq!(draft, "```\n    xa\n    b", "围栏内按行首缩进对齐");
+    }
+
+    struct TabProbe {
+        editor: Editor,
+        draft: String,
+        focused: bool,
+        focused_once: bool,
+    }
+
+    impl cpui::App for TabProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let result = self.editor.show(ui, &mut self.draft, "占位", (0, None, false), Vec::new);
+            self.focused = result.response.focused();
+            if !self.focused_once {
+                self.focused_once = true;
+                ui.focus(&result.response);
+            }
+            // 相邻的可聚焦控件：Tab 的焦点移动若生效就会落到它上面。
+            let _ = ui.button("相邻按钮");
+        }
+    }
+
+    fn drive_tab(draft: &str, selection: Selection, keys: &[(Key, bool)]) -> (String, Selection, bool) {
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut target = cpui::Offscreen::new(600.0, 320.0, 1.0).unwrap();
+        let mut app = TabProbe {
+            editor: Editor::default(),
+            draft: draft.to_owned(),
+            focused: false,
+            focused_once: false,
+        };
+        ctx.frame(&mut target, &mut app);
+        app.editor.selection = selection;
+        ctx.frame(&mut target, &mut app);
+        for &(key, shift) in keys {
+            ctx.input.shift = shift;
+            ctx.input.push_key(key);
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.shift = false;
+        }
+        (app.draft, app.editor.selection, app.focused)
+    }
+
+    #[test]
+    fn tab_walks_table_cells_and_indents_selected_lines() {
+        let draft = "| 名称 | 数量 |\n| --- | --- |\n| 苹果 | 12 |";
+        let name = draft.find("名称").unwrap();
+        let quantity = draft.find("数量").unwrap();
+        let apple = draft.find("苹果").unwrap();
+        let cell = |start: usize, text: &str| Selection { anchor: start, caret: start + text.len() };
+        let (out, selection, focused) = drive_tab(draft, cell(name, "名称"), &[(Key::Tab, false)]);
+        assert_eq!(out, draft, "表格内 Tab 只移动选区");
+        assert_eq!(selection, cell(quantity, "数量"));
+        assert!(focused, "Tab 不得把焦点移出输入区");
+        let (_, selection, _) = drive_tab(draft, cell(quantity, "数量"), &[(Key::Tab, false)]);
+        assert_eq!(selection, cell(apple, "苹果"), "末列 Tab 到下一行首列");
+        let (_, selection, _) = drive_tab(draft, cell(apple, "苹果"), &[(Key::Tab, true)]);
+        assert_eq!(selection, cell(quantity, "数量"), "Shift+Tab 回到上一格");
+
+        let (out, selection, focused) = drive_tab("abc", Selection::at(0), &[(Key::Tab, false)]);
+        assert_eq!(out, "    abc", "普通行 Tab 插 4 空格");
+        assert_eq!(selection, Selection::at(4));
+        assert!(focused);
+        let (out, selection, _) = drive_tab("    abc", Selection::at(7), &[(Key::Tab, true)]);
+        assert_eq!(out, "abc", "Shift+Tab 取消一级缩进");
+        assert_eq!(selection, Selection::at(3));
+        let (out, _, _) = drive_tab("a\nb", Selection { anchor: 0, caret: 3 }, &[(Key::Tab, false)]);
+        assert_eq!(out, "    a\n    b", "选区跨行时缩进全部行");
+        let (out, _, _) = drive_tab("    a\n    b", Selection { anchor: 0, caret: 11 }, &[(Key::Tab, true)]);
+        assert_eq!(out, "a\nb", "Shift+Tab 取消全部行缩进");
+    }
 }

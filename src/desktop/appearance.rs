@@ -218,6 +218,14 @@ pub(super) fn frosted_shadow(t: Theme) -> Color {
 }
 
 impl Preferences {
+    pub(super) const MIN_FONT_SIZE: u8 = 12;
+    pub(super) const MAX_FONT_SIZE: u8 = 28;
+    pub(super) const DEFAULT_FONT_SIZE: u8 = 14;
+    pub(super) const MIN_LINE_SPACING: f32 = 1.2;
+    pub(super) const MAX_LINE_SPACING: f32 = 2.2;
+    pub(super) const LINE_SPACING_STEP: f32 = 0.1;
+    pub(super) const DEFAULT_LINE_SPACING: f32 = super::DEFAULT_LINE_SPACING;
+
     pub(super) fn sidebar_image<'a>(&self, brand: &'a Bitmap) -> &'a Bitmap {
         rounded_portrait(self.theme).unwrap_or(brand)
     }
@@ -284,7 +292,36 @@ impl Preferences {
         self.wallpaper_blur = self.wallpaper_blur.map(|v| v.min(super::wallpaper::MAX_BLUR));
         if self.theme >= PALETTES.len() { self.theme = 0; }
         self.zoom = self.zoom.min(ZOOM_PERCENT.len() - 1);
-        if !(13..=16).contains(&self.font_size) { self.font_size = 14; }
+        // 旧偏好缺失字号字段时为 0，回退默认 14；超出范围的旧值夹紧到 12..=28。
+        self.font_size = if self.font_size == 0 {
+            Self::DEFAULT_FONT_SIZE
+        } else {
+            self.font_size.clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE)
+        };
+        if !(Self::MIN_LINE_SPACING..=Self::MAX_LINE_SPACING).contains(&self.line_spacing) {
+            self.line_spacing = if self.line_spacing > 0. {
+                self.line_spacing.clamp(Self::MIN_LINE_SPACING, Self::MAX_LINE_SPACING)
+            } else {
+                Self::DEFAULT_LINE_SPACING
+            };
+        }
+        // 旧偏好缺失时默认标准档；异常下标夹回最后一档。
+        self.sidebar_density = self.sidebar_density.min(super::SIDEBAR_DENSITIES.len() - 1);
+        // 旧偏好缺失时默认智能；非法下标统一回退智能，不落到手动。
+        if self.follow_mode >= super::FOLLOW_MODES.len() { self.follow_mode = super::FOLLOW_MODE_DEFAULT; }
+        // 未知 ID 与非法/保留组合在加载时剔除并回退默认；有效值规整为 CPUI 的规范写法。
+        self.shortcuts.retain(|id, text| {
+            if !SHORTCUT_BINDINGS.iter().any(|binding| binding.id == id.as_str()) {
+                return false;
+            }
+            match parse_shortcut_text(text.as_str()) {
+                Some(shortcut) => {
+                    *text = shortcut.to_text().unwrap_or_default();
+                    true
+                }
+                None => false,
+            }
+        });
         // 旧偏好只存了配色，首次读取时按原有的深浅模式展开，之后两项独立切换。
         self.mode.get_or_insert(if matches!(self.theme, 1 | 6..=8) { Mode::Dark } else { Mode::Light });
     }
@@ -334,12 +371,13 @@ impl Preferences {
     }
 }
 
+type FontChoices = Vec<(&'static str, &'static str)>;
+
 // 首次枚举会读取字体文件，放在后台；界面与等宽选择器共享同一份系统清单。
-fn font_choices(ui: &mut Ui<'_>, p: &mut Preferences) {
+fn font_lists() -> Option<&'static [FontChoices; 2]> {
     use std::sync::{Once, OnceLock};
-    type Choices = Vec<(&'static str, &'static str)>;
     static START: Once = Once::new();
-    static LISTS: OnceLock<[Choices; 2]> = OnceLock::new();
+    static LISTS: OnceLock<[FontChoices; 2]> = OnceLock::new();
     START.call_once(|| {
         std::thread::spawn(|| {
             let mut all = vec![("", "系统默认")];
@@ -352,20 +390,79 @@ fn font_choices(ui: &mut Ui<'_>, p: &mut Preferences) {
             let _ = LISTS.set([all, mono]);
         });
     });
-    let Some([all, mono]) = LISTS.get() else {
-        ui.text("正在读取系统字体…").muted().text_sm();
-        ui.request_repaint_after(std::time::Duration::from_millis(100));
-        return;
-    };
-    for (label, font, list) in [("界面字体", &mut p.font, all), ("代码字体", &mut p.mono_font, mono)] {
-        ui.row().w_fill().items_center().gap(12).children(|ui| {
-            ui.text(label).font_semibold().w(96);
-            let mut chosen = font.as_str();
-            if ui.combobox(&mut chosen, list).aria_label(label).placeholder("字体不可用，使用系统默认").w_fill().changed() {
-                *font = chosen.to_owned();
+    LISTS.get()
+}
+
+fn font_settings(ui: &mut Ui<'_>, p: &mut Preferences, lists: Option<&[FontChoices; 2]>) {
+    // 字体加载态只有占位文本，就绪后多出两行容器；按 key 隔离，避免后续兄弟控件 Id 整体平移。
+    ui.key("font-choices", |ui| {
+        let Some([all, mono]) = lists else {
+            ui.text("正在读取系统字体…").muted().text_sm();
+            ui.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
+        for (label, font, list) in [("界面字体", &mut p.font, all), ("代码字体", &mut p.mono_font, mono)] {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text(label).font_semibold().w(96);
+                let mut chosen = font.as_str();
+                if ui.combobox(&mut chosen, list).aria_label(label).placeholder("字体不可用，使用系统默认").w_fill().changed() {
+                    *font = chosen.to_owned();
+                }
+            });
+        }
+    });
+    ui.row().w_fill().items_center().gap(12).flex_wrap().children(|ui| {
+        ui.text("正文字号").font_semibold().w(112);
+        ui.row().items_center().gap(4).children(|ui| {
+            if ui.button("减小正文字号").icon(Icon::Minus).icon_only().small().outline()
+                .aria_label("减小正文字号").tooltip("减小正文字号")
+                .disabled(p.font_size <= Preferences::MIN_FONT_SIZE)
+                .clicked()
+            {
+                p.font_size = p.font_size.saturating_sub(1).max(Preferences::MIN_FONT_SIZE);
+            }
+            ui.text(format!("{} pt", p.font_size)).w(72).text_align(cpui::Align::Center).tabular_nums(true);
+            if ui.button("增大正文字号").icon(Icon::Plus).icon_only().small().outline()
+                .aria_label("增大正文字号").tooltip("增大正文字号")
+                .disabled(p.font_size >= Preferences::MAX_FONT_SIZE)
+                .clicked()
+            {
+                p.font_size = (p.font_size + 1).min(Preferences::MAX_FONT_SIZE);
             }
         });
-    }
+    });
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.text("会话列表密度").font_semibold();
+        ui.segmented(&mut p.sidebar_density).aria_label("会话列表密度").children(|g| {
+            for (i, label) in ["紧凑", "标准", "舒适"].into_iter().enumerate() {
+                g.item(i, label);
+            }
+        });
+    });
+    ui.row().w_fill().items_center().gap(12).flex_wrap().children(|ui| {
+        ui.text("行距").font_semibold().w(112);
+        ui.row().items_center().gap(4).children(|ui| {
+            let min = Preferences::MIN_LINE_SPACING + 0.001;
+            let max = Preferences::MAX_LINE_SPACING - 0.001;
+            if ui.button("减小行距").icon(Icon::Minus).icon_only().small().outline()
+                .aria_label("减小行距").tooltip("减小行距")
+                .disabled(p.line_spacing <= min)
+                .clicked()
+            {
+                p.line_spacing = ((p.line_spacing - Preferences::LINE_SPACING_STEP) * 100.).round() / 100.;
+                p.line_spacing = p.line_spacing.max(Preferences::MIN_LINE_SPACING);
+            }
+            ui.text(format!("{:.2}", p.line_spacing)).w(72).text_align(cpui::Align::Center).tabular_nums(true);
+            if ui.button("增大行距").icon(Icon::Plus).icon_only().small().outline()
+                .aria_label("增大行距").tooltip("增大行距")
+                .disabled(p.line_spacing >= max)
+                .clicked()
+            {
+                p.line_spacing = ((p.line_spacing + Preferences::LINE_SPACING_STEP) * 100.).round() / 100.;
+                p.line_spacing = p.line_spacing.min(Preferences::MAX_LINE_SPACING);
+            }
+        });
+    });
 }
 
 impl Desktop {
@@ -378,6 +475,10 @@ impl Desktop {
     }
 
     pub fn themes(&self) -> (Theme, Theme) {
+        super::set_line_spacing(self.prefs.line_spacing);
+        super::set_sidebar_density(self.prefs.sidebar_density);
+        super::set_follow_mode(self.prefs.follow_mode);
+        super::set_shortcuts(&self.prefs.shortcuts);
         (self.prefs.palette(false), self.prefs.palette(true))
     }
 
@@ -403,13 +504,15 @@ impl Desktop {
     pub(super) fn settings(&mut self, ui: &mut Ui<'_>, db: &Connection) {
         ui.tabs(&mut self.ai_settings, &[(false, "界面外观"), (true, "AI 助手")]).line();
         if self.ai_settings {
+            self.shortcut_capture = None;
             self.ai.assistant.options(ui, db);
+            self.diagnostic_section(ui, db);
             return;
         }
         let t = ui.theme();
         let compact = ui.window_size().0 < 900.;
         let p = &mut self.prefs;
-        let before = (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.font_size, p.font.clone(), p.mono_font.clone(), p.wallpaper_strength, p.wallpaper_blur);
+        let before = (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.shortcuts.clone(), (p.font_size, p.line_spacing, p.sidebar_density, p.follow_mode, p.font.clone(), p.mono_font.clone(), p.wallpaper_strength, p.wallpaper_blur));
 
         // 分组 1：外观与主题
         setting_section(ui, "外观", "选择背景，浅色和深色可以独立切换。", |ui| {
@@ -543,12 +646,16 @@ impl Desktop {
             });
         });
 
-        setting_section(ui, "字体", "输入名称搜索本机字体。字体重启后生效，正文字号即时生效。", |ui| {
-            font_choices(ui, p);
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("正文字号").font_semibold().w(96);
-                ui.segmented(&mut p.font_size).w_fill().aria_label("正文字号").children(|g| {
-                    for size in 13..=16 { g.item(size, format!("{size} pt")); }
+        setting_section(ui, "字体", "输入名称搜索本机字体。字体重启后生效，正文字号、行距与会话列表密度即时生效。", |ui| {
+            font_settings(ui, p, font_lists());
+        });
+        setting_section(ui, "对话", "助手回复跟随策略。智能上翻后暂停、回到底部恢复；始终新内容到达即贴底；手动只在点「回到底部」时滚动。", |ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                ui.text("助手回复跟随").font_semibold();
+                ui.segmented(&mut p.follow_mode).aria_label("助手回复跟随").children(|g| {
+                    for (i, label) in ["智能", "始终", "手动"].into_iter().enumerate() {
+                        g.item(i, label);
+                    }
                 });
             });
         });
@@ -571,11 +678,79 @@ impl Desktop {
             setting_switch(ui, "减少动态效果", "关闭流光、桌宠跳跃和界面过渡动画。", &mut p.reduce_motion);
         });
 
-        if before != (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.font_size, p.font.clone(), p.mono_font.clone(), p.wallpaper_strength, p.wallpaper_blur) {
+        setting_section(ui, "快捷键", "搜索或重绑应用级快捷键。字符组合键需含 ⌘/Ctrl/Alt；捕获时 Esc 取消，Backspace 或 Delete 恢复默认。", |ui| {
+            let mut capture = self.shortcut_capture;
+            if let Some(target) = capture {
+                // 捕获期间每帧清掉焦点，避免按键同时写入搜索框等文本控件。
+                ui.clear_focus();
+                if ui.take_key(Key::Escape) {
+                    capture = None;
+                } else if ui.take_key(Key::Backspace) || ui.take_key(Key::Delete) {
+                    p.shortcuts.remove(target);
+                    capture = None;
+                } else {
+                    let pressed = ui.input().shortcuts.iter().copied()
+                        .find(|shortcut| is_bindable_shortcut(*shortcut));
+                    if let Some(shortcut) = pressed {
+                        if let Some(text) = shortcut.to_text() {
+                            p.shortcuts.insert(target.to_owned(), text);
+                            capture = None;
+                        }
+                    }
+                }
+            }
+            let search = ui.text_input(&mut self.shortcut_search)
+                .w_fill().icon(Icon::Search)
+                .aria_label("搜索快捷键")
+                .placeholder("搜索快捷键名称或组合键")
+                .response();
+            if search.clicked() && capture.is_some() {
+                capture = None;
+            }
+            let query = self.shortcut_search.trim().to_lowercase();
+            let mut shown = 0usize;
+            ui.column().w_fill().gap(8).children(|ui| {
+                for binding in SHORTCUT_BINDINGS {
+                    let current = p.shortcuts.get(binding.id)
+                        .and_then(|text| parse_shortcut_text(text))
+                        .unwrap_or_else(|| binding.default_shortcut());
+                    let haystack = format!("{} {} {} {} {}", binding.id, binding.label, binding.hint, binding.default, current).to_lowercase();
+                    let capturing = capture == Some(binding.id);
+                    if !capturing && !query.is_empty() && !haystack.contains(&query) {
+                        continue;
+                    }
+                    shown += 1;
+                    ui.row().w_fill().items_center().gap(12).flex_wrap().children(|ui| {
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(binding.label).font_semibold();
+                            ui.text(if capturing { "等待按键… Esc 取消，Backspace 或 Delete 恢复默认" } else { binding.hint })
+                                .text_sm().muted().w_fill();
+                        });
+                        ui.row().px(10).py(3).rounded(6).bg(t.muted).border(1, t.border).children(|ui| {
+                            ui.text(current.to_string()).text_sm().font_semibold();
+                        });
+                        if ui.button(if capturing { "取消重绑" } else { "重绑" }).small().outline()
+                            .aria_label(format!("重绑{}", binding.label))
+                            .tooltip(if capturing { "Esc 取消，Backspace 或 Delete 恢复默认" } else { "按下新的组合键" })
+                            .clicked()
+                        {
+                            capture = if capturing { None } else { Some(binding.id) };
+                            if capture.is_some() { ui.clear_focus(); }
+                        }
+                    });
+                }
+            });
+            if shown == 0 {
+                ui.text("没有匹配的快捷键").text_sm().muted();
+            }
+            self.shortcut_capture = capture;
+        });
+
+        if before != (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.shortcuts.clone(), (p.font_size, p.line_spacing, p.sidebar_density, p.follow_mode, p.font.clone(), p.mono_font.clone(), p.wallpaper_strength, p.wallpaper_blur)) {
             match store::put(db, "desktop", p) {
                 Ok(()) => { self.notice.clear(); self.apply(ui); }
                 Err(e) => {
-                    (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.font_size, p.font, p.mono_font, p.wallpaper_strength, p.wallpaper_blur) = before;
+                    (p.mode, p.theme, p.zoom, p.glass, p.glass_transparency, p.reduce_motion, p.hide_pet, p.shortcuts, (p.font_size, p.line_spacing, p.sidebar_density, p.follow_mode, p.font, p.mono_font, p.wallpaper_strength, p.wallpaper_blur)) = before;
                     self.notice = e;
                 }
             }
@@ -990,4 +1165,574 @@ pub(super) fn setting_switch(ui: &mut Ui<'_>, title: &str, hint: &str, value: &m
         });
         ui.switch(value, "").aria_label(title).aria_description(hint);
     });
+}
+
+#[test]
+fn preferences_font_size_and_line_spacing_normalize_old_values() {
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    // 旧配置缺字段时用默认值：字号 14、行距 1.25。
+    store::put(&db, "desktop", &serde_json::json!({"theme": 0})).unwrap();
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    assert_eq!((app.prefs.font_size, app.prefs.line_spacing), (14, 1.25));
+    // 旧的 13..=16 分段值继续可用；越界值夹紧到 12..=28 与 1.2..=2.2。
+    store::put(&db, "desktop", &serde_json::json!({"font_size": 16, "line_spacing": 1.6})).unwrap();
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    assert_eq!((app.prefs.font_size, app.prefs.line_spacing), (16, 1.6));
+    for (font, spacing, expected) in [(99, 9.0, (28, 2.2)), (4, 0.1, (12, 1.2))] {
+        store::put(&db, "desktop", &serde_json::json!({"font_size": font, "line_spacing": spacing})).unwrap();
+        let app = Desktop::load(&db, ":memory:".into()).unwrap();
+        assert_eq!((app.prefs.font_size, app.prefs.line_spacing), expected, "旧值应夹紧：{font}/{spacing}");
+    }
+}
+
+#[test]
+fn sidebar_density_defaults_to_standard_and_normalizes_old_values() {
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    // 旧偏好没有密度字段时保持标准档。
+    store::put(&db, "desktop", &serde_json::json!({"theme": 0})).unwrap();
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    assert_eq!(app.prefs.sidebar_density, 1);
+    let _ = app.themes();
+    assert_eq!((crate::desktop::sidebar_density().row_height, crate::desktop::sidebar_density().font_size), (32., 13.5));
+    // 三档合法下标原样保留；越界值夹回最后一档。
+    for (saved, expected) in [(0, 0), (1, 1), (2, 2), (9, 2)] {
+        store::put(&db, "desktop", &serde_json::json!({"sidebar_density": saved})).unwrap();
+        let app = Desktop::load(&db, ":memory:".into()).unwrap();
+        assert_eq!(app.prefs.sidebar_density, expected, "旧密度值 {saved} 应归一为 {expected}");
+    }
+}
+
+#[test]
+fn sidebar_density_segmented_switches_persists_and_reapplies() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionRequest, Role, TreeId}};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.navigate(&db, "settings");
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(1220., 2000., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window| {
+        ctx.frame(target, window);
+        ctx.frame(target, window);
+    };
+    let click = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, label: &str| {
+        let (id, _) = ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少密度选项 {label}"));
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+        }));
+        frame(ctx, target, window);
+    };
+    let persisted = |db: &Connection| store::get::<Preferences>(db, "desktop").unwrap();
+    frame(&mut ctx, &mut target, &mut window);
+    for (label, index, expected) in [
+        ("紧凑", 0, (28., 13.)),
+        ("舒适", 2, (36., 14.)),
+        ("标准", 1, (32., 13.5)),
+    ] {
+        click(&mut ctx, &mut target, &mut window, label);
+        assert_eq!(window.app.prefs.sidebar_density, index);
+        assert_eq!(persisted(&window.db).sidebar_density, index);
+        let density = crate::desktop::sidebar_density();
+        assert_eq!((density.row_height, density.font_size), expected, "{label}档应下发对应行高与字号");
+    }
+}
+
+#[test]
+fn follow_mode_defaults_to_smart_and_normalizes_old_values() {
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    // 旧偏好没有跟随字段时默认智能跟随。
+    store::put(&db, "desktop", &serde_json::json!({"theme": 0})).unwrap();
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    assert_eq!(app.prefs.follow_mode, 0);
+    let _ = app.themes();
+    assert_eq!(crate::desktop::follow_mode(), crate::desktop::FollowMode::Smart);
+    // 三档合法下标原样保留；越界非法值回退智能，不落到手动。
+    for (saved, expected, mode) in [
+        (0, 0, crate::desktop::FollowMode::Smart),
+        (1, 1, crate::desktop::FollowMode::Always),
+        (2, 2, crate::desktop::FollowMode::Manual),
+        (9, 0, crate::desktop::FollowMode::Smart),
+    ] {
+        store::put(&db, "desktop", &serde_json::json!({"follow_mode": saved})).unwrap();
+        let app = Desktop::load(&db, ":memory:".into()).unwrap();
+        assert_eq!(app.prefs.follow_mode, expected, "旧跟随值 {saved} 应归一为 {expected}");
+        let _ = app.themes();
+        assert_eq!(crate::desktop::follow_mode(), mode, "跟随值 {saved} 应下发 {mode:?}");
+    }
+}
+
+#[test]
+fn follow_mode_segmented_switches_persists_and_applies() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionRequest, Role, TreeId}};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.navigate(&db, "settings");
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(1220., 2000., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window| {
+        ctx.frame(target, window);
+        ctx.frame(target, window);
+    };
+    let click = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, label: &str| {
+        let (id, _) = ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少跟随选项 {label}"));
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+        }));
+        frame(ctx, target, window);
+    };
+    let persisted = |db: &Connection| store::get::<Preferences>(db, "desktop").unwrap();
+    frame(&mut ctx, &mut target, &mut window);
+    for (label, index, mode) in [
+        ("始终", 1, crate::desktop::FollowMode::Always),
+        ("手动", 2, crate::desktop::FollowMode::Manual),
+        ("智能", 0, crate::desktop::FollowMode::Smart),
+    ] {
+        click(&mut ctx, &mut target, &mut window, label);
+        assert_eq!(window.app.prefs.follow_mode, index, "{label}档下标");
+        assert_eq!(persisted(&window.db).follow_mode, index, "{label}档应落库");
+        assert_eq!(crate::desktop::follow_mode(), mode, "{label}档应即时下发消息区");
+    }
+}
+
+#[test]
+fn font_size_and_line_spacing_steppers_step_persist_and_disable_at_bounds() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionRequest, Role, TreeId}};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.navigate(&db, "settings");
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(1220., 2000., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window| {
+        ctx.frame(target, window);
+        ctx.frame(target, window);
+    };
+    let find = |ctx: &Context, label: &str| {
+        ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少按钮 {label}"))
+    };
+    let click = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, label: &str| -> bool {
+        let (id, _) = find(ctx, label);
+        let applied = ctx.accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None,
+        });
+        frame(ctx, target, window);
+        applied
+    };
+    let persisted = |db: &Connection| store::get::<Preferences>(db, "desktop").unwrap();
+    let all_text = |ctx: &Context| ctx.accessibility().nodes.iter()
+        .filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_string))
+        .collect::<Vec<_>>().join("\n");
+    frame(&mut ctx, &mut target, &mut window);
+    let rendered = all_text(&ctx);
+    assert!(rendered.contains("14 pt") && rendered.contains("1.25"), "初始应显示默认字号与行距：\n{rendered}");
+
+    assert!(click(&mut ctx, &mut target, &mut window, "增大正文字号"), "字号步进按钮应可点击");
+    assert_eq!(window.app.prefs.font_size, 15);
+    assert_eq!(persisted(&window.db).font_size, 15);
+    assert!(click(&mut ctx, &mut target, &mut window, "减小正文字号"));
+    assert_eq!(window.app.prefs.font_size, 14);
+
+    assert!(click(&mut ctx, &mut target, &mut window, "增大行距"));
+    assert_eq!(window.app.prefs.line_spacing, 1.35);
+    assert_eq!(persisted(&window.db).line_spacing, 1.35);
+    assert!(click(&mut ctx, &mut target, &mut window, "减小行距"));
+    assert_eq!(window.app.prefs.line_spacing, 1.25);
+    assert!(click(&mut ctx, &mut target, &mut window, "减小行距"));
+    assert_eq!(window.app.prefs.line_spacing, 1.2, "低于下限时夹紧到 1.2");
+    assert!(find(&ctx, "减小行距").1.is_disabled(), "到下限后减小行距应置灰");
+    assert!(!click(&mut ctx, &mut target, &mut window, "减小行距"), "置灰边界不接受点击");
+    assert_eq!(window.app.prefs.line_spacing, 1.2, "置灰边界点击不再变化");
+
+    // 推高到上限，确认字号与行距都在边界置灰且不再越界。
+    window.app.prefs.font_size = 27;
+    window.app.prefs.line_spacing = 2.15;
+    window.app.save(&window.db);
+    frame(&mut ctx, &mut target, &mut window);
+    assert!(click(&mut ctx, &mut target, &mut window, "增大正文字号"));
+    assert_eq!(window.app.prefs.font_size, 28);
+    assert!(find(&ctx, "增大正文字号").1.is_disabled(), "到上限后增大字号应置灰");
+    assert!(click(&mut ctx, &mut target, &mut window, "增大行距"));
+    assert_eq!(window.app.prefs.line_spacing, 2.2);
+    assert!(find(&ctx, "增大行距").1.is_disabled(), "到上限后增大行距应置灰");
+    assert!(!click(&mut ctx, &mut target, &mut window, "增大行距"));
+    assert_eq!(window.app.prefs.line_spacing, 2.2);
+}
+
+#[test]
+fn font_size_stepper_click_lands_when_font_lists_become_ready_mid_frame() {
+    use cpui::{Context, Offscreen, accesskit::{Action, ActionRequest, Role, TreeId}};
+    struct FontSettingsProbe {
+        prefs: Preferences,
+        lists: Option<[FontChoices; 2]>,
+    }
+    impl cpui::App for FontSettingsProbe {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            setting_section(ui, "字体", "", |ui| font_settings(ui, &mut self.prefs, self.lists.as_ref()));
+        }
+    }
+    let mut probe = FontSettingsProbe { prefs: Preferences::default(), lists: None };
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(1220., 2000., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, probe: &mut FontSettingsProbe| {
+        ctx.frame(target, probe);
+        ctx.frame(target, probe);
+    };
+    let find = |ctx: &Context, label: &str| {
+        let (id, node) = ctx.accessibility().nodes.into_iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少按钮 {label}"));
+        (id, node.is_disabled())
+    };
+
+    frame(&mut ctx, &mut target, &mut probe);
+    let (loading_up, loading_up_disabled) = find(&ctx, "增大正文字号");
+    let (loading_down, _) = find(&ctx, "减小正文字号");
+    assert!(!loading_up_disabled, "字体列表加载中字号步进按钮也应可用");
+    assert_eq!(probe.prefs.font_size, Preferences::DEFAULT_FONT_SIZE);
+
+    // 模拟字体扫描在两次无障碍操作之间完成：点击仍指向加载态那一帧取到的节点 id。
+    probe.lists = Some([
+        vec![("", "系统默认"), ("测试界面字体", "测试界面字体")],
+        vec![("", "系统默认"), ("测试等宽字体", "测试等宽字体")],
+    ]);
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::Click, target_tree: TreeId::ROOT, target_node: loading_up, data: None,
+    }));
+    frame(&mut ctx, &mut target, &mut probe);
+    assert_eq!(probe.prefs.font_size, 15, "字体列表就绪的同一帧内，加载态节点上的点击不应丢失");
+
+    let (ready_up, _) = find(&ctx, "增大正文字号");
+    let (ready_down, _) = find(&ctx, "减小正文字号");
+    assert_eq!(ready_up, loading_up, "字体列表就绪不应改变增大字号按钮的节点 id");
+    assert_eq!(ready_down, loading_down, "字体列表就绪不应改变减小字号按钮的节点 id");
+
+    // 就绪后继续用当前快照操作同一组按钮。
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::Click, target_tree: TreeId::ROOT, target_node: ready_down, data: None,
+    }));
+    frame(&mut ctx, &mut target, &mut probe);
+    assert_eq!(probe.prefs.font_size, Preferences::DEFAULT_FONT_SIZE);
+}
+
+#[test]
+fn shortcuts_default_fallback_and_override_apply() {
+    use cpui::Shortcut;
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    // 未保存任何快捷键时使用各平台默认组合。
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    let _ = app.themes();
+    assert_eq!(
+        crate::desktop::configured_shortcut("global.search"),
+        Shortcut::command('k')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("chat.find"),
+        Shortcut::command('f')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("chat.find_replace"),
+        Shortcut::command('f').alt()
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("git.next_hunk"),
+        Shortcut::new('n')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("git.previous_hunk"),
+        Shortcut::new('p')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.search"),
+        Shortcut::command('/')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.page1"),
+        Shortcut::command('1')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.page4"),
+        Shortcut::command('4')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.today"),
+        Shortcut::command('b')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.new"),
+        Shortcut::command('n')
+    );
+
+    // 合法覆盖生效并持久化；无修饰键、CPUI 内建编辑组合、普通编辑键与未知 ID 在规范化时剔除。
+    store::put(
+        &db,
+        "desktop",
+        &serde_json::json!({
+            "shortcuts": {
+                "global.search": "mod-shift-k",
+                "chat.find": "a",
+                "chat.find_replace": "mod-z",
+                "tasks.new": "mod-enter",
+                "unknown": "mod-u"
+            }
+        }),
+    )
+    .unwrap();
+    let app = Desktop::load(&db, ":memory:".into()).unwrap();
+    assert_eq!(app.prefs.shortcuts.len(), 1, "非法与未知快捷键应被剔除");
+    let _ = app.themes();
+    assert_eq!(
+        crate::desktop::configured_shortcut("global.search"),
+        Shortcut::command('k').shift()
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("chat.find"),
+        Shortcut::command('f')
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("chat.find_replace"),
+        Shortcut::command('f').alt()
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("tasks.new"),
+        Shortcut::command('n')
+    );
+    let reloaded = store::get::<Preferences>(&db, "desktop").unwrap();
+    assert_eq!(
+        reloaded.shortcuts.get("global.search").map(String::as_str),
+        Some("mod-shift-k")
+    );
+}
+
+#[test]
+fn shortcut_rebinding_captures_persists_and_can_cancel_or_reset() {
+    use cpui::{
+        Context, Key, Offscreen, Shortcut,
+        accesskit::{Action, ActionRequest, Role, TreeId},
+    };
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.navigate(&db, "settings");
+    let mut ctx = Context::new(app.themes().0);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(1220., 1600., 1.).unwrap();
+    let frame = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window| {
+        ctx.frame(target, window);
+        ctx.frame(target, window);
+    };
+    let click = |ctx: &mut Context, target: &mut Offscreen, window: &mut Window, label: &str| {
+        let (id, _) = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少快捷键按钮 {label}"));
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: None,
+        }));
+        frame(ctx, target, window);
+    };
+
+    frame(&mut ctx, &mut target, &mut window);
+    click(&mut ctx, &mut target, &mut window, "重绑全局搜索");
+    assert_eq!(window.app.shortcut_capture, Some("global.search"));
+    ctx.input.push_shortcut(Shortcut::command('j'));
+    frame(&mut ctx, &mut target, &mut window);
+    assert_eq!(
+        window
+            .app
+            .prefs
+            .shortcuts
+            .get("global.search")
+            .map(String::as_str),
+        Some("mod-j")
+    );
+    assert_eq!(
+        store::get::<Preferences>(&window.db, "desktop")
+            .unwrap()
+            .shortcuts
+            .get("global.search")
+            .map(String::as_str),
+        Some("mod-j")
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("global.search"),
+        Shortcut::command('j')
+    );
+    assert!(
+        window.app.query.is_empty(),
+        "捕获的全局搜索快捷键不能同时打开搜索框"
+    );
+
+    click(&mut ctx, &mut target, &mut window, "重绑全局搜索");
+    ctx.input.push_key(Key::Escape);
+    frame(&mut ctx, &mut target, &mut window);
+    assert_eq!(
+        window
+            .app
+            .prefs
+            .shortcuts
+            .get("global.search")
+            .map(String::as_str),
+        Some("mod-j"),
+        "Esc 取消不改绑定"
+    );
+
+    click(&mut ctx, &mut target, &mut window, "重绑全局搜索");
+    ctx.input.push_key(Key::Backspace);
+    frame(&mut ctx, &mut target, &mut window);
+    assert!(
+        !window.app.prefs.shortcuts.contains_key("global.search"),
+        "Backspace 恢复默认时移除覆盖"
+    );
+    assert_eq!(
+        crate::desktop::configured_shortcut("global.search"),
+        Shortcut::command('k')
+    );
+}
+
+#[test]
+#[ignore = "生成设置页密度分段截图到 target/verification/b5-density/"]
+fn sidebar_density_settings_snapshot() {
+    use cpui::{Context, Offscreen};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/b5-density");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (dark, name) in [(false, "light"), (true, "dark")] {
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+        app.prefs.reduce_motion = true;
+        app.prefs.hide_pet = true;
+        app.navigate(&db, "settings");
+        let (light, night) = app.themes();
+        let mut ctx = Context::new(if dark { night } else { light });
+        let mut window = Window::new(db, app);
+        let mut target = Offscreen::new(1220., 1900., 1.).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut window);
+        }
+        let snap = target.snapshot();
+        let rgba: Vec<u8> = snap.pixels.iter().flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        }).collect();
+        std::fs::write(
+            dir.join(format!("settings-density-{name}.png")),
+            cpui_render::png::encode(snap.width, snap.height, &rgba),
+        ).unwrap();
+    }
+}
+
+#[test]
+fn max_font_size_and_line_spacing_do_not_overflow_narrow_settings() {
+    use cpui::{Context, Offscreen};
+    let db = Connection::open_in_memory().unwrap();
+    store::init(&db).unwrap();
+    let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+    app.prefs.font_size = Preferences::MAX_FONT_SIZE;
+    app.prefs.line_spacing = Preferences::MAX_LINE_SPACING;
+    app.navigate(&db, "settings");
+    let (light, _) = app.themes();
+    let mut ctx = Context::new(light);
+    let mut window = Window::new(db, app);
+    let mut target = Offscreen::new(480., 900., 1.).unwrap();
+    ctx.frame(&mut target, &mut window);
+    ctx.frame(&mut target, &mut window);
+    let labels = ["正文字号", "减小正文字号", "28 pt", "增大正文字号", "会话列表密度", "紧凑", "标准", "舒适", "行距", "减小行距", "2.20", "增大行距"];
+    let tree = ctx.accessibility();
+    for label in labels {
+        let (_, node) = tree.nodes.iter()
+            .find(|(_, n)| n.value() == Some(label) || n.label() == Some(label))
+            .unwrap_or_else(|| panic!("缺少字号/行距控件 {label}"));
+        let rect = node.bounds().unwrap_or_else(|| panic!("{label} 缺少边界"));
+        assert!(
+            rect.x0 >= 0. && rect.x1 <= 480.,
+            "480 宽度下 {label} 越界 {rect:?}"
+        );
+        if label == "正文字号" || label == "行距" {
+            // 112 宽标签在 28pt 下也要保持单行，不挤成两行。
+            assert!(rect.y1 - rect.y0 <= 40., "{label} 在 28pt 下换行了：{rect:?}");
+        }
+    }
+    // 设置页原有配色网格在 480 下即会撑宽，与新字号无关；这里只确认新增字号/行距控件不越界。
+}
+
+#[test]
+#[ignore = "生成字号与行距对照截图到 target/verification/phase9/"]
+fn type_scale_snapshot() {
+    use cpui::{Context, Offscreen};
+    let answer = "## 排版检查\n第一段正文用来观察行距变化，它包含足够长的句子以便在窄列里自然换行，第二行应与第一行保持相同的行高等距。\n\n第二段包含 **加粗** 与 `行内代码`。\n\n- 列表项一\n- 列表项二\n\n```rust\nfn main() {\n    let value = 42;\n    println!(\"{value}\");\n}\n```";
+    let sessions = serde_json::json!([{
+        "title": "字号与行距样本",
+        "archived": false,
+        "turns": [{"question": "检查排版", "answer": answer, "provider": "pi", "usage": "", "session": "", "error": ""}]
+    }]);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase9");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (dark, name) in [(false, "light"), (true, "dark")] {
+        for (font_size, line_spacing, file) in [
+            (Preferences::DEFAULT_FONT_SIZE, Preferences::DEFAULT_LINE_SPACING, "after"),
+            (20, 1.8, "large"),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            store::init(&db).unwrap();
+            store::put(&db, "aiChatSessions", &sessions).unwrap();
+            let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+            app.prefs.reduce_motion = true;
+            app.prefs.hide_pet = true;
+            app.prefs.font_size = font_size;
+            app.prefs.line_spacing = line_spacing;
+            app.ai.assistant.open_chat(0);
+            app.navigate(&db, "chat");
+            let (light, night) = app.themes();
+            let mut ctx = Context::new(if dark { night } else { light });
+            let mut window = Window::new(db, app);
+            let mut target = Offscreen::new(842., 660., 1.).unwrap();
+            for _ in 0..3 { ctx.frame(&mut target, &mut window); }
+            let snap = target.snapshot();
+            let rgba: Vec<u8> = snap.pixels.iter().flat_map(|p| {
+                let [a, r, g, b] = p.to_be_bytes();
+                [r, g, b, a]
+            }).collect();
+            std::fs::write(dir.join(format!("{file}-{name}.png")), cpui_render::png::encode(snap.width, snap.height, &rgba)).unwrap();
+        }
+        // 设置页字体分组：展示字号与行距步进器。
+        let db = Connection::open_in_memory().unwrap();
+        store::init(&db).unwrap();
+        let mut app = Desktop::load(&db, ":memory:".into()).unwrap();
+        app.prefs.reduce_motion = true;
+        app.prefs.hide_pet = true;
+        app.navigate(&db, "settings");
+        let (light, night) = app.themes();
+        let mut ctx = Context::new(if dark { night } else { light });
+        let mut window = Window::new(db, app);
+        let mut target = Offscreen::new(1220., 1900., 1.).unwrap();
+        for _ in 0..3 { ctx.frame(&mut target, &mut window); }
+        let snap = target.snapshot();
+        let rgba: Vec<u8> = snap.pixels.iter().flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        }).collect();
+        std::fs::write(dir.join(format!("settings-{name}.png")), cpui_render::png::encode(snap.width, snap.height, &rgba)).unwrap();
+    }
 }

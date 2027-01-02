@@ -995,6 +995,8 @@ fn codex_row(
             write: delta.cache_write,
             cost: None,
             requests,
+            elapsed_ms: None,
+            outcome: None,
             local: false,
         },
         stopped: false,

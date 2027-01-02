@@ -485,11 +485,20 @@ pub(super) fn heatmap(ui: &mut Ui<'_>, data: &Heatmap) {
         });
 }
 
-/// 24 小时分布柱图（按本地时间、当前筛选范围）。
+/// 24 小时分布柱图（按本地时间、当前筛选范围）：强调色标最忙小时，淡底色带罩住最忙连续 9 小时。
 pub(super) fn hourly(ui: &mut Ui<'_>, hours: &[u64; 24]) {
     let pointer = ui.pointer();
     let total: u64 = hours.iter().copied().fold(0, u64::saturating_add);
-    let label = format!("24 小时 Token 分布：共 {} Token", count(total));
+    let peak = busiest_hour(hours);
+    let span = busiest_span(hours);
+    let mut label = format!("24 小时 Token 分布：共 {} Token", count(total));
+    if let Some(peak) = peak {
+        label.push_str(&format!("；最忙 {peak:02}:00–{peak:02}:59"));
+    }
+    if let Some(from) = span {
+        let to = (from + HOURLY_SPAN) % 24;
+        label.push_str(&format!("；最忙连续 {HOURLY_SPAN} 小时 {from:02}:00–{to:02}:00"));
+    }
     ui.canvas(Sizing::FILL, 160.)
         .track_pointer()
         .aria_label("24 小时分布")
@@ -527,6 +536,17 @@ pub(super) fn hourly(ui: &mut Ui<'_>, hours: &[u64; 24]) {
             }
             let slot = plot_w / 24.;
             let bar_w = bar_w0.clamp(3., 16.);
+            // 工作带跨午夜时拆成两段，避免绕回画到左侧之外。
+            if let Some(from) = span {
+                let band = accent.alpha(0.08);
+                let end = from + HOURLY_SPAN;
+                if end <= 24 {
+                    p.rect(Rect::new(left + from as f32 * slot, top, HOURLY_SPAN as f32 * slot, plot_h), band);
+                } else {
+                    p.rect(Rect::new(left + from as f32 * slot, top, (24 - from) as f32 * slot, plot_h), band);
+                    p.rect(Rect::new(left, top, (end - 24) as f32 * slot, plot_h), band);
+                }
+            }
             let local = local_pointer(p, pointer);
             let hovered = local.and_then(|(x, y)| {
                 if !p.response().hovered() || x < left || x > right || y < top || y > bottom + 18. {
@@ -543,7 +563,13 @@ pub(super) fn hourly(ui: &mut Ui<'_>, hours: &[u64; 24]) {
                 }
                 let seg = ((*value as f64 / max as f64) as f32 * plot_h).max(1.);
                 let x = left + hour as f32 * slot + (slot - bar_w) / 2.;
-                let color = if hovered == Some(hour) { accent } else { accent.alpha(0.82) };
+                let color = if Some(hour) == peak {
+                    accent
+                } else if hovered == Some(hour) {
+                    accent.alpha(0.72)
+                } else {
+                    accent.alpha(0.32)
+                };
                 p.rounded(Rect::new(x, bottom - seg, bar_w, seg), [2., 2., 0., 0.], color);
             }
             for hour in [0usize, 6, 12, 18] {
@@ -552,10 +578,6 @@ pub(super) fn hourly(ui: &mut Ui<'_>, hours: &[u64; 24]) {
                 let x = (left + hour as f32 * slot + (slot - tw) / 2.).clamp(0., (w - tw).max(0.));
                 p.text(font, (x, bottom + 6.), text, muted_fg);
             }
-            let last = "23";
-            let lw = p.measure(font, last);
-            let lx = (left + 23.5 * slot - lw / 2.).min(w - lw - 2.).max(0.);
-            p.text(font, (lx, bottom + 6.), last, muted_fg);
             if let Some(hour) = hovered {
                 let lines = vec![
                     format!("{hour:02}:00–{hour:02}:59"),
@@ -566,6 +588,29 @@ pub(super) fn hourly(ui: &mut Ui<'_>, hours: &[u64; 24]) {
                 tooltip(p, at, &lines);
             }
         });
+}
+
+const HOURLY_SPAN: usize = 9;
+
+/// Token 最高的小时；并列时取更早的小时，全 0 时返回 None。
+fn busiest_hour(hours: &[u64; 24]) -> Option<usize> {
+    let max = hours.iter().copied().max().unwrap_or(0);
+    (max > 0).then(|| hours.iter().position(|&value| value == max).unwrap_or(0))
+}
+
+/// 最忙的连续 9 小时起点（可跨午夜）；总和并列时取更早的起点，全 0 时返回 None。
+fn busiest_span(hours: &[u64; 24]) -> Option<usize> {
+    if hours.iter().all(|&value| value == 0) {
+        return None;
+    }
+    let mut best = (0usize, 0u64);
+    for from in 0..24 {
+        let sum = (0..HOURLY_SPAN).fold(0u64, |acc, k| acc.saturating_add(hours[(from + k) % 24]));
+        if from == 0 || sum > best.1 {
+            best = (from, sum);
+        }
+    }
+    Some(best.0)
 }
 
 #[cfg(test)]
@@ -588,5 +633,27 @@ mod tests {
         let labels: Vec<u32> = month_label_weeks(&data).into_iter().map(|(_, month)| month).collect();
         let expected: Vec<u32> = (1..=12).collect();
         assert_eq!(labels, expected);
+    }
+
+    #[test]
+    fn busiest_hour_and_nine_hour_band_wrap_midnight() {
+        let mut hours = [0u64; 24];
+        // 21:00 起连跨午夜 9 小时各 10 Token（21..24 与 0..6），中午另有单小时峰值。
+        for hour in [21, 22, 23, 0, 1, 2, 3, 4, 5] {
+            hours[hour] = 10;
+        }
+        hours[12] = 50;
+        assert_eq!(busiest_hour(&hours), Some(12));
+        assert_eq!(busiest_span(&hours), Some(21));
+        assert_eq!(hours.iter().copied().sum::<u64>(), 140);
+        // 并列最忙小时与并列最忙工作带都取更早的起点。
+        let mut ties = [0u64; 24];
+        ties[2] = 7;
+        ties[12] = 7;
+        assert_eq!(busiest_hour(&ties), Some(2));
+        assert_eq!(busiest_span(&ties), Some(0));
+        // 全 0 时不高亮、不画带。
+        assert_eq!(busiest_hour(&[0u64; 24]), None);
+        assert_eq!(busiest_span(&[0u64; 24]), None);
     }
 }

@@ -43,6 +43,12 @@ fn prepare(source: Source) -> Result<(Picture, Bitmap), String> {
     Ok((Picture { id, size: data.len(), staged: Some(Arc::new(temp(&data)?)) }, fit(&image, THUMB)))
 }
 
+#[cfg(test)]
+pub(super) fn fixture_picture() -> Picture {
+    prepare(Source::Paste(cpui_render::png::encode(2, 2, &[42, 12, 80, 255].repeat(4))))
+        .unwrap().0
+}
+
 #[derive(Default)]
 pub(super) struct Pictures {
     pub items: Vec<Picture>,

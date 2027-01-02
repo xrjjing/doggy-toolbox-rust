@@ -902,6 +902,13 @@ fn non_neg_u64(value: Option<i64>) -> Option<u64> {
     value.filter(|v| *v >= 0).map(|v| v as u64)
 }
 
+/// Pi 日志里的 `durationMs` 转毫秒；非有限或负值按缺失留空。
+fn elapsed_ms_from(duration: Option<f64>) -> Option<u64> {
+    duration
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.round() as u64)
+}
+
 fn parse_pi_usage(usage: &PiUsage) -> Option<ParsedPiUsage> {
     let input = non_neg_u64(usage.input);
     let output = non_neg_u64(usage.output);
@@ -1042,6 +1049,8 @@ fn handle_pi_record(
                 write: usage.write,
                 cost: usage.cost,
                 requests: Some(1),
+                elapsed_ms: elapsed_ms_from(message.duration_ms),
+                outcome: None,
                 local: false,
             };
             upsert_row(
@@ -1098,6 +1107,8 @@ fn handle_pi_record(
                 write: usage.write,
                 cost: usage.cost,
                 requests: Some(1),
+                elapsed_ms: elapsed_ms_from(rec.duration_ms),
+                outcome: None,
                 local: false,
             };
             upsert_row(
@@ -1246,6 +1257,10 @@ fn handle_claude_line(
         write,
         cost: None,
         requests: Some(1),
+        // Claude 日志没有耗时字段，保持缺失而不推算。
+        elapsed_ms: None,
+        // 外部 CLI 日志没有可靠结束语义，状态保持未知。
+        outcome: None,
         local: false,
     };
     upsert_row(
@@ -1458,4 +1473,54 @@ fn dedupe_order(a: &CachedRow, b: &CachedRow) -> std::cmp::Ordering {
         .then_with(|| a.row.project.is_empty().cmp(&b.row.project.is_empty()))
         .then_with(|| b.row.cost.is_some().cmp(&a.row.cost.is_some()))
         .then_with(|| a.key.cmp(&b.key))
+}
+
+#[cfg(test)]
+mod elapsed_tests {
+    use super::*;
+
+    #[test]
+    fn pi_duration_ms_fills_message_and_usage_rows_and_missing_stays_none() {
+        let rec: PiRecord = serde_json::from_str(
+            r#"{"type":"message","id":"m1","timestamp":"2026-01-02T03:04:06.000Z","message":{"role":"assistant","model":"gpt-5","timestamp":1767323045000,"durationMs":1250.4,"usage":{"input":100,"output":20}}}"#,
+        )
+        .unwrap();
+        let mut state = PiState::default();
+        let mut rows = HashMap::new();
+        handle_pi_record(&rec, 1, "filekey", 0, &mut state, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.values().next().unwrap().row.elapsed_ms, Some(1250));
+
+        let rec: PiRecord = serde_json::from_str(
+            r#"{"type":"usage","id":"u1","timestamp":"2026-01-02T03:04:06.000Z","durationMs":2500,"model":"m","input":10,"output":2}"#,
+        )
+        .unwrap();
+        let mut rows = HashMap::new();
+        handle_pi_record(&rec, 2, "filekey", 0, &mut state, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.values().next().unwrap().row.elapsed_ms, Some(2500));
+
+        let rec: PiRecord = serde_json::from_str(
+            r#"{"type":"message","id":"m2","timestamp":"2026-01-02T03:05:06.000Z","message":{"role":"assistant","model":"gpt-5","timestamp":1767323105000,"usage":{"input":5,"output":1}}}"#,
+        )
+        .unwrap();
+        let mut rows = HashMap::new();
+        handle_pi_record(&rec, 3, "filekey", 0, &mut state, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.values().next().unwrap().row.elapsed_ms, None);
+        assert_eq!(elapsed_ms_from(Some(f64::NAN)), None);
+        assert_eq!(elapsed_ms_from(Some(-1.0)), None);
+    }
+
+    #[test]
+    fn claude_rows_leave_elapsed_missing() {
+        let line: ClaudeLine = serde_json::from_str(
+            r#"{"type":"assistant","timestamp":"2026-02-01T10:00:00.000Z","cwd":"/tmp/Proj","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+        )
+        .unwrap();
+        let mut rows = HashMap::new();
+        handle_claude_line(&line, 0, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.values().next().unwrap().row.elapsed_ms, None);
+    }
 }

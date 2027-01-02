@@ -9,6 +9,7 @@ use cpui::{IconName as Icon, Tone, Ui};
 use model::{
     Breakdown, DonutDim, Filter, Heatmap, Options, Preset, Snapshot, Trend, Totals, UNKNOWN,
 };
+pub(crate) use model::{Outcome, turn_outcome};
 use std::{
     io::{BufWriter, Write as _},
     path::Path,
@@ -16,6 +17,8 @@ use std::{
 };
 
 type ScanResult = Result<(Vec<Row>, Vec<String>), String>;
+
+const REQUEST_LOG_DIALOG: &str = "ai-dashboard-request-log";
 
 /// 扫描器与聚合器共用的单行用量记录。
 /// `ts` 为 Unix 秒，旧数据缺失时间时为 0；`input` 为净输入（不含缓存读写），
@@ -32,6 +35,12 @@ pub(crate) struct Row {
     pub write: u64,
     pub cost: Option<f64>,
     pub requests: Option<u64>,
+    /// 本轮或本次请求的总耗时（毫秒）；无耗时来源的日志与旧记录缺字段时为 None。
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    /// 请求结果；外部日志无可靠结束语义时保持 None，旧缓存缺字段也按未知加载。
+    #[serde(default)]
+    pub outcome: Option<Outcome>,
     pub local: bool,
 }
 
@@ -303,6 +312,7 @@ impl Dashboard {
         if current {
             let snapshot = self.snapshot.take().expect("checked");
             self.render(ui, &snapshot, today);
+            self.request_log(ui, &snapshot);
             self.snapshot = Some(snapshot);
         } else if !self.agg_error.is_empty() && self.agg_failed.as_ref() == Some(&desired) {
             self.agg_failed_state(ui);
@@ -326,6 +336,16 @@ impl Dashboard {
                 ui.spinner().size(14);
                 ui.text("正在扫描本机日志…").text_sm().muted();
             });
+        }
+        if ui
+            .button("请求日志")
+            .icon(Icon::List)
+            .outline()
+            .small()
+            .tooltip("以只读浮窗查看当前筛选下的请求日志，可滚动与复制")
+            .clicked()
+        {
+            ui.open_dialog(REQUEST_LOG_DIALOG);
         }
         if ui
             .button("刷新")
@@ -628,7 +648,7 @@ impl Dashboard {
             }
             if total > rows.len() {
                 ui.text(format!(
-                    "已显示最近 {} 条，共 {} 条；完整数据请导出 CSV。",
+                    "已显示最近 {} 条，共 {} 条；完整数据可在「请求日志」查看或导出 CSV。",
                     rows.len(),
                     total
                 ))
@@ -636,6 +656,54 @@ impl Dashboard {
                 .muted();
             }
         });
+    }
+
+    /// 请求日志只读浮窗：复用当前快照与原始 Row，超过 20 行时在只读文本域内滚动。
+    fn request_log(&self, ui: &mut Ui<'_>, snapshot: &Snapshot) {
+        if !ui.is_dialog_open(REQUEST_LOG_DIALOG) {
+            return;
+        }
+        let mut text = snapshot.log_text(&self.external, &self.internal, self.oldest_first);
+        let total = snapshot.totals.rows;
+        let shown = snapshot.recent.len();
+        let order = if self.oldest_first { "最早在前" } else { "最新在前" };
+        let height = (ui.window_size().1 - 200.).clamp(160., 317.);
+        let mut copied = false;
+        let mut close = false;
+        let _ = ui.dialog(REQUEST_LOG_DIALOG).title("请求日志").children(|ui| {
+            ui.text(format!("当前筛选共 {total} 条，{order}；只读，可选中复制或复制全部。"))
+                .text_sm()
+                .muted()
+                .w_fill();
+            ui.textarea(&mut text)
+                .mono()
+                .no_wrap()
+                .read_only()
+                .h(height)
+                .aria_label("请求日志内容");
+            if total > shown {
+                ui.text(format!("已显示最近 {shown} 条，共 {total} 条；完整数据请导出 CSV。"))
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+            }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                if ui.button("复制全部").icon(Icon::Copy).outline().small().clicked() {
+                    copied = true;
+                }
+                ui.spacer();
+                if ui.button("关闭").small().outline().clicked() {
+                    close = true;
+                }
+            });
+        });
+        if copied {
+            ui.copy_text(&text);
+            ui.toast("已复制请求日志").success();
+        }
+        if close {
+            ui.close_dialog(REQUEST_LOG_DIALOG);
+        }
     }
 
     fn export_csv(&mut self, today: NaiveDate) {
@@ -718,6 +786,7 @@ fn loading_panel(ui: &mut Ui<'_>, text: &str) {
 
 /// 缓存两个口径的说明：主数字是缓存读取 ÷ 全部 Token，副标题命中率分母是全部输入 Token。
 const CACHE_TIP: &str = "缓存占比 = 缓存读取 ÷ 全部 Token；命中率 = 缓存读取 ÷ 全部输入 Token（含缓存读取与写入）";
+const OUTCOME_TIP: &str = "成功率 = 成功 ÷ 已知终态（成功 + 取消 + 失败）；状态未知的记录单列且不计入分母";
 
 fn kpi_card(ui: &mut Ui<'_>, title: &str, value: &str, sub: &str, tip: &str) {
     crate::desktop::panel(ui).p(10).gap(3).children(|ui| {
@@ -757,6 +826,28 @@ fn cost_text(totals: &Totals, empty_hint: &str) -> (String, String) {
         )
     } else {
         (model::money(totals.cost), format!("{} 条记录均有费用", totals.rows))
+    }
+}
+
+fn outcome_text(totals: &Totals, empty_hint: &str) -> (String, String) {
+    if totals.rows == 0 {
+        ("—".into(), empty_hint.into())
+    } else if totals.known_outcomes() == 0 {
+        ("—".into(), format!("{} 条记录状态均未提供", totals.rows))
+    } else {
+        let rate = totals.success_rate().map(model::percent).unwrap_or_else(|| "—".into());
+        let sub = if totals.unknown_outcomes() == 0 {
+            format!("成功 {} · 取消 {} · 失败 {}", totals.success, totals.cancelled, totals.failed)
+        } else {
+            format!(
+                "成功 {} · 取消 {} · 失败 {} · 未知 {}",
+                totals.success,
+                totals.cancelled,
+                totals.failed,
+                totals.unknown_outcomes()
+            )
+        };
+        (rate, sub)
     }
 }
 
@@ -800,6 +891,8 @@ fn today_card(ui: &mut Ui<'_>, today: &Totals) {
             metric_tile(ui, "今日 Token", &token_value, &token_sub, "");
             let (requests, requests_sub) = request_text(today, "今日暂无记录");
             metric_tile(ui, "今日请求数", &requests, &requests_sub, "");
+            let (rate, rate_sub) = outcome_text(today, "今日暂无记录");
+            metric_tile(ui, "今日成功率", &rate, &rate_sub, OUTCOME_TIP);
             let (cost, cost_sub) = cost_text(today, "今日暂无记录");
             let cost_title = if cost_partial(today) { "今日已知费用" } else { "今日费用" };
             metric_tile(ui, cost_title, &cost, &cost_sub, "");
@@ -829,6 +922,8 @@ fn cards(ui: &mut Ui<'_>, totals: &Totals) {
         kpi_card(ui, "总 Token", &model::compact(totals.total()), &token_sub, "");
         let (requests, requests_sub) = request_text(totals, "当前筛选暂无记录");
         kpi_card(ui, "总请求数", &requests, &requests_sub, "");
+        let (rate, rate_sub) = outcome_text(totals, "当前筛选暂无记录");
+        kpi_card(ui, "成功率", &rate, &rate_sub, OUTCOME_TIP);
         let (cost, cost_sub) = cost_text(totals, "当前筛选暂无记录");
         let cost_title = if cost_partial(totals) { "已知费用" } else { "总费用" };
         kpi_card(ui, cost_title, &cost, &cost_sub, "");
@@ -878,7 +973,9 @@ fn heat_content(ui: &mut Ui<'_>, heat: &Heatmap) {
 fn hourly_content(ui: &mut Ui<'_>, hours: &[u64; 24]) {
     ui.row().w_fill().items_center().flex_wrap().gap(8).children(|ui| {
         ui.text("24 小时分布").font_semibold();
-        ui.text("按本地时间、当前筛选范围统计").text_sm().muted();
+        ui.text("按本地时间、当前筛选范围统计 · 强调色柱为最忙小时，淡色带为最忙连续 9 小时")
+            .text_sm()
+            .muted();
     });
     charts::hourly(ui, hours);
 }
@@ -892,6 +989,13 @@ fn detail_row(ui: &mut Ui<'_>, row: &Row) {
             } else {
                 badge.tone(Tone::Neutral);
             }
+            let tone = match row.outcome {
+                Some(Outcome::Success) => Tone::Success,
+                Some(Outcome::Cancelled) => Tone::Warning,
+                Some(Outcome::Failed) => Tone::Danger,
+                None => Tone::Neutral,
+            };
+            ui.badge(model::outcome_label(row.outcome)).tone(tone);
             ui.text(model::agent_label(&row.agent)).text_sm().font_semibold();
             ui.text(model::model_label(&row.model)).text_sm().muted().truncate();
             ui.text(model::project_label(&row.project)).text_sm().muted().truncate();
@@ -910,6 +1014,12 @@ fn detail_row(ui: &mut Ui<'_>, row: &Row) {
             .text_sm()
             .muted();
             ui.spacer();
+            ui.text(match row.elapsed_ms {
+                Some(ms) => format!("耗时 {:.1} 秒", ms as f64 / 1000.),
+                None => "耗时未提供".into(),
+            })
+            .text_sm()
+            .muted();
             ui.text(match row.requests {
                 Some(value) => format!("{} 次请求", model::count(value)),
                 None => "请求数未提供".into(),
@@ -1093,16 +1203,19 @@ mod tests {
         assert!(line.contains("'@project"));
         // ts=0 无时间戳记录时间列标注为未知且时间戳为 0
         assert!(line.starts_with("时间未知,0,"));
-        // 费用/请求缺失时留空，不写 0
-        assert!(line.ends_with(",3,,"), "缺失字段应留空：{line}");
+        // 费用/请求/耗时/状态缺失时留空，不写 0
+        assert!(line.ends_with(",3,,,,"), "缺失字段应留空：{line}");
 
         let mut quoted = row(0, "a\"b", "-1+2,3", "");
         quoted.cost = Some(1.5);
         quoted.requests = Some(4);
+        quoted.elapsed_ms = Some(1250);
+        quoted.outcome = Some(Outcome::Cancelled);
         let line = csv_line(&quoted);
         assert!(line.contains("\"a\"\"b\""), "引号字段需双写转义：{line}");
         assert!(line.contains("\"'-1+2,3\""), "含逗号字段需加引号：{line}");
-        assert!(line.ends_with(",4,1.500000"));
+        assert!(line.ends_with(",4,1.500000,1250,已取消"), "总耗时与状态列应写在末尾：{line}");
+        assert!(CSV_HEADER.ends_with(",总耗时ms,状态"), "表头缺耗时或状态列：{CSV_HEADER}");
 
         // 空字段走未标注文案，与公式前缀处理互不影响。
         let unknown = row(0, "", "", "");
@@ -1110,6 +1223,67 @@ mod tests {
         assert!(line.contains("未标注智能体"), "空智能体应标注未标注：{line}");
         assert!(line.contains("未标注模型"), "空模型应标注未标注：{line}");
         assert!(line.contains("未指定项目"), "空项目应标注未指定：{line}");
+    }
+
+    #[test]
+    fn old_cache_rows_missing_elapsed_ms_deserialize_as_none() {
+        let old: Row = serde_json::from_str(
+            r#"{"ts":1,"agent":"pi","model":"m","project":"p","input":1,"output":2,"read":0,"write":0,"cost":null,"requests":null,"local":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.elapsed_ms, None);
+        assert_eq!(old.outcome, None, "旧缓存缺状态字段应按未知加载");
+        assert!(csv_line(&old).ends_with(",3,,,,"));
+        let mut timed = old;
+        timed.elapsed_ms = Some(2500);
+        assert!(csv_line(&timed).ends_with(",2500,"));
+        timed.outcome = Some(Outcome::Failed);
+        let back: Row = serde_json::from_str(&serde_json::to_string(&timed).unwrap()).unwrap();
+        assert_eq!(back.outcome, Some(Outcome::Failed));
+    }
+
+    #[test]
+    fn outcomes_count_known_terminals_and_unknown_separately_from_success_rate() {
+        let today = date(2024, 3, 10);
+        let stamp = Local.with_ymd_and_hms(2024, 3, 10, 9, 0, 0).unwrap().timestamp();
+        let mut success_a = row(stamp, "pi", "m", "p");
+        success_a.local = true;
+        success_a.outcome = Some(Outcome::Success);
+        let mut success_b = row(stamp, "pi", "m", "p");
+        success_b.local = true;
+        success_b.outcome = Some(Outcome::Success);
+        let mut cancelled = row(stamp, "pi", "m", "p");
+        cancelled.local = true;
+        cancelled.outcome = Some(Outcome::Cancelled);
+        let mut failed = row(stamp, "pi", "m", "p");
+        failed.local = true;
+        failed.outcome = Some(Outcome::Failed);
+        // 外部日志没有可靠结束语义：两条均保持未知，不得计入成功率分母。
+        let unknown_a = row(stamp, "claude", "m", "p");
+        let unknown_b = row(stamp, "codex", "m", "p");
+
+        let (snap, _) = build(
+            &[unknown_a.clone(), unknown_b.clone()],
+            &[success_a, success_b, cancelled, failed],
+            &Filter::default(),
+            today,
+        );
+        assert_eq!(snap.totals.rows, 6);
+        assert_eq!(snap.totals.success, 2);
+        assert_eq!(snap.totals.cancelled, 1);
+        assert_eq!(snap.totals.failed, 1);
+        assert_eq!(snap.totals.known_outcomes(), 4);
+        assert_eq!(snap.totals.unknown_outcomes(), 2);
+        assert_eq!(snap.totals.success_rate(), Some(0.5));
+        assert_ne!(snap.totals.success_rate(), Some(2.0 / 6.0));
+        assert_eq!(snap.today.success_rate(), Some(0.5));
+        assert_eq!(snap.today.unknown_outcomes(), 2);
+
+        // 全部未知时不给成功率，未知数单列。
+        let (unknown_only, _) = build(&[unknown_a, unknown_b], &[], &Filter::default(), today);
+        assert_eq!(unknown_only.totals.unknown_outcomes(), 2);
+        assert_eq!(unknown_only.totals.known_outcomes(), 0);
+        assert_eq!(unknown_only.totals.success_rate(), None);
     }
 
     #[test]
@@ -1247,6 +1421,133 @@ mod tests {
             .map(|(_, node)| node.value().map(str::to_owned))
             .collect();
         assert!(shown.iter().any(|value| value.as_deref() == Some(option)), "下拉框未切换到 {option:?}：{shown:?}");
+    }
+
+    fn save_png(target: &Offscreen, path: &std::path::Path) {
+        let snap = target.snapshot();
+        let rgba: Vec<_> = snap
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                let [a, r, g, b] = pixel.to_be_bytes();
+                [r, g, b, a]
+            })
+            .collect();
+        std::fs::write(path, cpui_render::png::encode(snap.width, snap.height, &rgba)).unwrap();
+    }
+
+    fn button_rect(ctx: &Context, label: &str) -> Rect {
+        find_rect(
+            ctx,
+            Role::Button,
+            |node| node.label() == Some(label) || node.value() == Some(label),
+            &format!("按钮 {label:?}"),
+        )
+    }
+
+    #[test]
+    fn outcome_kpi_detail_and_request_log_dialog_reuse_rows_with_scroll_and_copy() {
+        let shots = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/verification/phase13");
+        std::fs::create_dir_all(&shots).unwrap();
+        for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let now = Local::now().timestamp();
+            let at = |minute: i64| now - (60 - minute) * 60;
+            let mut external = Vec::new();
+            let mut internal = Vec::new();
+            // 30 条交错时间：外部 14 条状态未知，内部 16 条为成功 8 / 取消 4 / 失败 4。
+            for i in 0..16 {
+                let mut r = row(at(i * 2), "pi", &format!("local-{i:02}"), "demo");
+                r.input = 20 + i as u64;
+                r.output = 8;
+                r.elapsed_ms = Some(1500);
+                r.local = true;
+                r.outcome = Some(match i {
+                    0..8 => Outcome::Success,
+                    8..12 => Outcome::Cancelled,
+                    _ => Outcome::Failed,
+                });
+                internal.push(r);
+            }
+            for i in 0..14 {
+                let mut r = row(at(i * 2 + 1), "claude", &format!("ext-{i:02}"), "demo");
+                r.input = 10 + i as u64;
+                r.output = 5;
+                external.push(r);
+            }
+            let mut dashboard = Dashboard::default();
+            dashboard.entered = true;
+            dashboard.loaded = true;
+            dashboard.data_rev = 1;
+            dashboard.external = Arc::new(external);
+            dashboard.internal = Arc::new(internal);
+            let mut screen = UsageScreen { dashboard, assistant: crate::ai::Assistant::default() };
+            let mut ctx = Context::new(Theme { motion: 0.0, ..theme });
+            let mut target = Offscreen::new(842., 550., 1.).unwrap();
+            settle(&mut ctx, &mut target, &mut screen);
+
+            let text = usage_text(&ctx);
+            assert!(text.contains("成功率"), "{name}: 缺少成功率 KPI：{text}");
+            assert!(text.contains("50.0%"), "{name}: 成功率应以已知终态为分母：{text}");
+            assert!(text.contains("成功 8 · 取消 4 · 失败 4 · 未知 14"), "{name}: 已知三态与未知应分列：{text}");
+            assert!(
+                text.contains("已取消") && text.contains("失败") && text.contains("未提供"),
+                "{name}: 明细应显示三态与未知：{text}"
+            );
+            let overflow: Vec<_> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let rect = node.bounds()?;
+                    (rect.x0 < -0.5 || rect.x1 > 842.5).then(|| (node.role(), node.label().map(str::to_owned), rect))
+                })
+                .collect();
+            assert!(overflow.is_empty(), "{name}: 842×550 下控件横向越界：{overflow:?}");
+
+            // 打开请求日志：30 条记录超过明细 20 条上限，只读文本域限高滚动，可整段复制。
+            let log_button = button_rect(&ctx, "请求日志");
+            mouse_click(&mut ctx, &mut target, &mut screen, log_button, "请求日志按钮");
+            ctx.frame(&mut target, &mut screen);
+            ctx.frame(&mut target, &mut screen);
+            let log_node = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::MultilineTextInput)
+                .map(|(_, node)| node.clone())
+                .unwrap_or_else(|| panic!("{name}: 缺少请求日志只读文本域：\n{}", usage_text(&ctx)));
+            let log = log_node.value().unwrap_or_default();
+            assert!(log.starts_with(LOG_HEADER), "{name}: 请求日志应以表头开始：{log}");
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines.len(), 31, "{name}: 应列出 30 条记录与 1 行表头");
+            assert!(lines.iter().skip(1).any(|line| line.contains("|未提供|")), "{name}: 外部状态应为未提供：{log}");
+            assert!(lines.iter().skip(1).any(|line| line.contains("|成功|")), "{name}: 缺少成功行：{log}");
+            assert!(lines.iter().skip(1).any(|line| line.contains("|已取消|")), "{name}: 缺少已取消行：{log}");
+            assert!(lines.iter().skip(1).any(|line| line.contains("|失败|")), "{name}: 缺少失败行：{log}");
+            assert!(log_node.is_read_only(), "{name}: 请求日志应为只读文本域");
+            let bounds = log_node.bounds().expect("请求日志文本域缺边界");
+            assert!(bounds.y1 - bounds.y0 <= 320., "{name}: 请求日志应限高滚动，实际 {bounds:?}");
+            assert!(
+                bounds.x0 >= 0. && bounds.x1 <= 842. && bounds.y0 >= 0. && bounds.y1 <= 550.,
+                "{name}: 请求日志越界 {bounds:?}"
+            );
+            let copy = button_rect(&ctx, "复制全部");
+            assert!(copy.x0 >= 0. && copy.x1 <= 842. && copy.y0 >= 0. && copy.y1 <= 550., "{name}: 复制按钮越界 {copy:?}");
+            save_png(&target, &shots.join(format!("dashboard-request-log-{name}.png")));
+
+            let (x, y) = (((copy.x0 + copy.x1) / 2.) as f32, ((copy.y0 + copy.y1) / 2.) as f32);
+            ctx.input.pointer = Some((x, y));
+            ctx.frame(&mut target, &mut screen);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut screen);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            let output = ctx.frame(&mut target, &mut screen);
+            let copied = output.clipboard.expect("点击复制全部应写入剪贴板");
+            assert_eq!(copied, log, "{name}: 复制内容应与只读日志一致");
+            assert!(!copied.contains("/Users/") && !copied.contains("cwd"), "{name}: 请求日志不应暴露路径或命令：{copied}");
+        }
     }
 
     #[test]

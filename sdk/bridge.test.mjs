@@ -56,11 +56,18 @@ const server = createServer(async (req, res) => {
   if (!body) {res.writeHead(404).end(); return}
   const payload = JSON.parse(body)
   requests.push({payload, key: req.headers.authorization || req.headers['x-api-key']})
-  if (mode === 'pi-thinking') {
+  if (mode === 'pi-thinking' || mode === 'pi-thinking-long') {
     res.writeHead(200, {'content-type':'text/event-stream'})
-    for (const delta of [{reasoning_content:'private-fixture'}, {content:'OK'}]) {
-      res.write(`data: ${JSON.stringify({choices:[{index:0, delta}]})}\n\n`)
+    const chunk = delta => res.write(`data: ${JSON.stringify({choices:[{index:0, delta}]})}\n\n`)
+    if (mode === 'pi-thinking') {
+      chunk({reasoning_content:'先核对状态行'})
+    } else {
+      // 首段超过摘录上限，第二段隔 1 秒到达，用于核对按码点截断与 500ms 节流。
+      chunk({reasoning_content:'核'.repeat(200)})
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      chunk({reasoning_content:`${'对'.repeat(110)}🙂尾巴`})
     }
+    chunk({content:'OK'})
     return res.end('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
   }
   if (mode) return respond(res)
@@ -199,6 +206,18 @@ try {
   assert.equal(thinking.at(-1).type, 'done')
   assert.ok(thinking.some(e => e.type === 'activity' && !e.text), '思考中应只发送空的活动信号')
   assert.equal(thinking.filter(e => e.type === 'delta').map(e => e.text).join(''), 'OK')
+  assert.deepEqual(thinking.filter(e => e.type === 'thinking_excerpt').map(e => e.text), ['先核对状态行'], '思考摘录只报文本本身')
+  mode = 'pi-thinking-long'
+  const excerpts = (await run('pi')).filter(e => e.type === 'thinking_excerpt').map(e => e.text)
+  const thought = '核'.repeat(200) + '对'.repeat(110) + '🙂尾巴'
+  assert.equal(excerpts.length, 2, `两段思考隔 1 秒到达，应各上报一次：${excerpts.join(' | ')}`)
+  assert.equal(excerpts[0], '核'.repeat(120), '摘录只留最近 120 个码点')
+  assert.ok(thought.endsWith(excerpts[1]) && excerpts[1].endsWith('🙂尾巴'), '摘录应随思考累积到最新文本')
+  for (const text of excerpts) {
+    assert.ok([...text].length <= 120, `摘录超过 120 字：${[...text].length}`)
+    assert.ok(!text.includes('\n'), '摘录应折成一行')
+    assert.ok([...text].every(c => c.length > 1 || c.charCodeAt(0) < 0xd800 || c.charCodeAt(0) > 0xdfff), `截断切开了码点：${text}`)
+  }
   mode = 'codex'
   requests.length = 0
   const codexEvents = await run(mode, true)
@@ -246,6 +265,8 @@ try {
       if (method === 'tools/list') result = {tools:[{name:'echo',description:'echo',inputSchema:{type:'object',properties:{word:{type:'string'}}}}]}
       if (method === 'tools/call') {
         writeFileSync(process.argv[2],params.arguments.word)
+        // 故意慢于 1 秒，用于核对工具耗时的秒时显示分支。
+        await new Promise(resolve => setTimeout(resolve, 1200))
         result = {content:[{type:'text',text:'ok'}]}
       }
       console.log(JSON.stringify({jsonrpc:'2.0',id,result}))
@@ -264,6 +285,12 @@ try {
       assert.equal(events.filter(e => e.type === 'approval').length, mcp ? 3 : editing ? 2 : 1)
       const running = events.filter(e => e.type === 'tool' && e.text.endsWith(' · 执行中'))
       assert.equal(running.length, allow ? (editing ? 2 : 1) : 0, `${mode} 工具执行状态必须与实际授权一致`)
+      const finished = events.filter(e => e.type === 'tool' && e.text.includes(' · 已完成')).map(e => e.text)
+      const seconds = finished.map(line => / · 已完成 · ([0-9.]+)s$/.exec(line)?.[1]).filter(Boolean)
+      const millis = finished.map(line => / · 已完成 · ([0-9]+)ms$/.exec(line)?.[1]).filter(Boolean)
+      if (allow && mode === 'pi' && mcp) assert.ok(seconds.length === 1 && Number(seconds[0]) >= 1.2, `延迟 1.2 秒的工具应按秒显示：${finished.join(' | ')}`)
+      else if (allow && mode === 'pi') assert.ok(millis.length === finished.length && !seconds.length, `不足 1 秒的耗时按毫秒显示：${finished.join(' | ')}`)
+      else if (allow) assert.ok(finished.length && finished.every(line => !/ · [0-9.]+(ms|s)$/.test(line)), `Claude 拿不到耗时时不能编造：${finished.join(' | ')}`)
       if (allow) assert.equal(await readFile(output, 'utf8'), mcp ? 'hi' : 'edited-fixture')
       else await assert.rejects(readFile(output), {code:'ENOENT'})
       const path = output.slice(root.length + 1)
@@ -328,6 +355,51 @@ try {
     const second = JSON.stringify(requests[1].payload)
     if (allow) assert.ok(second.includes('SKILL_BODY_MARKER'), '授权后未读到真实技能定义')
     else assert.ok(!second.includes('SKILL_BODY_MARKER') && second.includes('未获本次操作授权'), '拒绝授权后仍读到技能定义')
+  }
+  // 合成 Pi RPC：只验证压缩事件转发，不发起模型请求。
+  const fakePiDir = join(root, 'fake-pi-bin')
+  await mkdir(fakePiDir, {recursive:true})
+  await writeFile(join(fakePiDir, 'pi'), `#!/usr/bin/env node
+const { createInterface } = require('node:readline')
+const out = line => process.stdout.write(JSON.stringify(line) + '\\n')
+createInterface({ input: process.stdin }).on('line', raw => {
+  let msg
+  try { msg = JSON.parse(raw) } catch { return }
+  if (msg.type === 'get_state') return out({ id: msg.id, type: 'response', success: true, data: { sessionId: 'fake-session', model: { provider: 'fixture', id: 'vision' }, thinkingLevel: 'off' } })
+  if (msg.type === 'get_session_stats') return out({ id: msg.id, type: 'response', success: true, data: { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, assistantMessages: 0, contextUsage: { tokens: 0, contextWindow: 64000 } } })
+  if (msg.type !== 'prompt') return
+  out({ id: msg.id, type: 'response', success: true, data: { disposition: 'started' } })
+  setTimeout(() => {
+    out({ type: 'compaction_start', reason: 'threshold' })
+    out({ type: 'compaction_end', reason: 'threshold', result: { summary: '合成压缩摘要 **加粗**', firstKeptEntryId: 'kept-secret-id', tokensBefore: 123, estimatedTokensAfter: 45, details: { modifiedFiles: ['secret-path'] } }, aborted: false, willRetry: false })
+    out({ type: 'compaction_end', reason: 'manual', aborted: false, willRetry: false, errorMessage: '失败细节不得转发' })
+    out({ type: 'compaction_end', reason: 'threshold', result: { summary: '界'.repeat(6000) + '尾' }, aborted: false, willRetry: false })
+    out({ type: 'turn_start' })
+    out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'OK' } })
+    out({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }], stopReason: 'stop' } })
+    out({ type: 'agent_settled' })
+  }, 10)
+})
+`, {mode: 0o755})
+  {
+    mode = undefined
+    requests.length = 0
+    const events = await run('pi', false, false, false, undefined, root, {PATH: `${fakePiDir}:${process.env.PATH}`})
+    console.log('pi compaction', events.map(e => e.type).join(','))
+    assert.equal(events.at(-1).type, 'done')
+    const steps = events.filter(e => e.type === 'step').map(e => e.text)
+    assert.ok(steps.includes('上下文压缩完成') && steps.includes('上下文压缩未完成'), `压缩阶段步骤缺失：${steps.join(' | ')}`)
+    const summaries = events.filter(e => e.type === 'compaction_summary')
+    assert.equal(summaries.length, 2, `只应转发两次成功压缩的摘要：${JSON.stringify(summaries)}`)
+    for (const e of summaries) assert.deepEqual(Object.keys(e).sort(), ['text', 'type'], '事件只保留 {type,text} 形状')
+    assert.equal(summaries[0].text, '合成压缩摘要 **加粗**')
+    assert.ok(Buffer.byteLength(summaries[1].text, 'utf8') <= 16 * 1024, `摘要超过 16 KiB：${Buffer.byteLength(summaries[1].text, 'utf8')}`)
+    assert.equal([...summaries[1].text].filter(c => c === '界').length, 5461, '应按 UTF-8 字节上限截断到码点边界')
+    assert.ok(!summaries[1].text.endsWith('尾'))
+    const wire = JSON.stringify(events)
+    for (const secret of ['kept-secret-id', 'tokensBefore', 'secret-path', '失败细节不得转发']) {
+      assert.ok(!wire.includes(secret), `压缩元数据或失败详情不应转发：${secret}`)
+    }
   }
   // 真实 Pi 配置存在旧版 apiKeys 且无 auth.json 时，隔离运行也不能迁移或创建用户文件。
   const legacyPi = join(root, 'legacy-pi')
