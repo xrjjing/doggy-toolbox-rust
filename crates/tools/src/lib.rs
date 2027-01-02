@@ -8,7 +8,8 @@
 //!
 //! 模块划分：`util`（通用编解码与日期换算）、`ui_kit`（公共控件）、
 //! 以及按类别拆分的 `basic_tools` / `format_tools` / `text_tools` / `time_tools` /
-//! `net_tools` / `crypto_tools` / `media_tools` / `command_tools` / `curl_tool`。
+//! `net_tools` / `crypto_tools` / `media_tools` / `command_tools` / `curl_tool` /
+//! `safety_tools`。
 
 mod basic_tools;
 mod command_tools;
@@ -18,6 +19,7 @@ mod daily_tools;
 mod format_tools;
 mod media_tools;
 mod net_tools;
+mod safety_tools;
 mod text_tools;
 mod time_tools;
 mod translate_tools;
@@ -81,6 +83,8 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("translate", "翻译与划词翻译", "日常效率"),
     ("timer", "倒计时", "日常效率"),
     ("calculator", "计算器", "日常效率"),
+    ("mcp-config", "MCP 配置校验与转换", "安全与加密"),
+    ("skill-check", "技能包安全检查", "安全与加密"),
 ];
 
 /// 敏感工具：`review()` 必须返回 `None`，不把密钥 / 密文 / 敏感数据 / 凭据交给 AI 复核草稿。
@@ -117,6 +121,7 @@ pub struct Workbench {
     curl: curl_tool::State,
     daily: daily_tools::State,
     translate: translate_tools::State,
+    safety: safety_tools::State,
 }
 
 impl Workbench {
@@ -143,6 +148,9 @@ impl Workbench {
             "curl" => curl_tool::ui(ui, &mut self.curl),
             "calculator" | "timer" => daily_tools::ui(ui, &mut self.daily, key),
             "translate" => translate_tools::ui(ui, &mut self.translate, key),
+            "mcp-config" | "skill-check" => {
+                safety_tools::ui(ui, &mut self.safety, key)
+            }
             _ => {
                 ui.alert(format!("未实现的工具：{key}")).danger();
             }
@@ -201,6 +209,7 @@ impl Workbench {
             "curl" => self.curl.snapshot(),
             "calculator" | "timer" => daily_tools::snapshot(&self.daily, key),
             "translate" => translate_tools::snapshot(&self.translate, key),
+            "mcp-config" | "skill-check" => safety_tools::snapshot(&self.safety, key),
             _ => Snapshot::default(),
         }
     }
@@ -235,7 +244,7 @@ mod tests {
 
     #[test]
     fn tools_catalog_has_43_reference_keys_plus_two_python_only() {
-        assert_eq!(TOOLS.len(), 48);
+        assert_eq!(TOOLS.len(), 50);
         for key in [
             "base64",
             "url",
@@ -285,6 +294,8 @@ mod tests {
         }
         assert!(TOOLS.iter().any(|(key, _, _)| *key == "curl"));
         assert!(TOOLS.iter().any(|(key, _, _)| *key == "excel"));
+        assert!(TOOLS.iter().any(|(key, _, _)| *key == "mcp-config"));
+        assert!(TOOLS.iter().any(|(key, _, _)| *key == "skill-check"));
         // key 不重复
         let mut keys: Vec<&str> = TOOLS.iter().map(|(key, _, _)| *key).collect();
         keys.sort_unstable();

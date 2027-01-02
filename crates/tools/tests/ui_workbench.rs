@@ -75,7 +75,7 @@ const VERIFIED_UI_KEYS: &[&str] = &[
     "excel", "text", "text-sort", "charcount", "mask", "regex", "color", "password", "mock",
     "diff", "time", "datecalc", "cron", "ua", "ip", "hash", "hmac", "jwt", "crypto", "rsa",
     "qrcode", "img-base64", "websocket", "git", "docker", "docker-service", "docker-swarm",
-    "nginx", "curl", "translate", "timer", "calculator",
+    "nginx", "curl", "translate", "timer", "calculator", "mcp-config", "skill-check",
 ];
 
 /// 把一个工具挂到 760 宽容器里，模拟宿主提供的最小宽度。
@@ -2083,6 +2083,265 @@ fn ui_google_live_translation() {
 
 fn _catalog_marker_placeholder() {}
 
+struct SafetyFixtures {
+    mcp_valid: String,
+    mcp_invalid: String,
+    skill_dir: String,
+    skill_zip: String,
+}
+
+/// 写入仅含合成内容的只读检查样本，不触碰真实配置与用户目录。
+fn safety_fixtures(tag: &str) -> SafetyFixtures {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("仓库根目录")
+        .join("target/verification/phase13/fixtures")
+        .join(tag);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mcp_valid = root.join("mcp.json");
+    std::fs::write(
+        &mcp_valid,
+        r#"{
+  "mcpServers": {
+    "docs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": {"API_KEY": "ui-fixture-secret-value"},
+      "description": "demo server"
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ui-fixture-header-value"}
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let mcp_invalid = root.join("bad.json");
+    std::fs::write(&mcp_invalid, r#"{"mcpServers": {"demo": {"url": "ftp://bad"}}}"#).unwrap();
+    let skill_dir = root.join("demo-skill");
+    std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: 合成技能样本\n---\n\n# Demo\n",
+    )
+    .unwrap();
+    std::fs::write(skill_dir.join("scripts/run.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(skill_dir.join(".env"), b"UI_FIXTURE_SECRET=hidden\n").unwrap();
+    let skill_zip = root.join("bad.zip");
+    std::fs::write(
+        &skill_zip,
+        stored_zip(&[
+            ("SKILL.md", b"---\nname: demo-skill\ndescription: ok\n---\n"),
+            ("../evil.txt", b"x"),
+        ]),
+    )
+    .unwrap();
+    SafetyFixtures {
+        mcp_valid: mcp_valid.to_string_lossy().into_owned(),
+        mcp_invalid: mcp_invalid.to_string_lossy().into_owned(),
+        skill_dir: skill_dir.to_string_lossy().into_owned(),
+        skill_zip: skill_zip.to_string_lossy().into_owned(),
+    }
+}
+
+/// 构造只含 Stored 条目的最小 ZIP，供界面测试验证恶意路径拒绝。
+fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = out.len() as u32;
+        let name = name.as_bytes();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    let cd_size = out.len() as u32 - cd_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn wait_for_ui(h: &mut Harness, predicate: impl Fn(&Harness) -> bool, what: &str) {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 3 {
+        if predicate(h) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        h.frame();
+    }
+    assert!(predicate(h), "等待超时：{what}\n{}", h.dump());
+}
+
+#[test]
+fn ui_safety_tools_validate_mcp_and_skill_readonly() {
+    let fixtures = safety_fixtures("ui");
+
+    let mut h = Harness::new("mcp-config");
+    h.assert_rendered("mcp-config", "MCP 配置校验与转换", "校验并预览", "MCP 配置 JSON 文件路径");
+    h.assert_empty_state();
+    h.set_input("MCP 配置 JSON 文件路径", &fixtures.mcp_valid);
+    h.click("校验并预览");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 2 && h.outputs()[0].contains("校验通过"),
+        "MCP 合法配置异步校验",
+    );
+    h.assert_output_contains("校验通过：2 个服务");
+    h.assert_output_contains("目标 Pi（mcp.json）");
+    h.assert_output_contains("目标 Claude（--mcp-config）");
+    h.assert_output_contains("目标 Codex（config.toml）");
+    h.assert_output_contains("<保留原值>");
+    assert!(!h.all_text().contains("ui-fixture-secret-value"));
+    assert!(!h.all_text().contains("ui-fixture-header-value"));
+    h.assert_no_alert();
+    h.click("复制转换预览");
+    assert!(h.clipboard.as_deref().is_some_and(|text| text.contains("mcpServers")));
+    h.pass("mcp-config", "合成 JSON 校验通过，输出 Pi/Claude/Codex 预览且不显示 env/headers 原值");
+
+    h.set_input(&fixtures.mcp_valid, &fixtures.mcp_invalid);
+    h.click("校验并预览");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 2 && h.outputs()[0].contains("校验未通过"),
+        "MCP 非法配置校验",
+    );
+    h.assert_output_contains("url：需要 http 或 https");
+    h.assert_output_contains("未生成转换预览");
+    h.assert_text_contains("结果见上方校验结果");
+    assert!(!h.all_text().contains("ftp://bad"));
+    h.pass("mcp-config", "无效 URL 给出精确字段错误且不生成预览");
+
+    let mut h = Harness::new("skill-check");
+    h.assert_rendered("skill-check", "技能包安全检查", "检查技能包", "技能目录或 ZIP 压缩包路径");
+    h.assert_empty_state();
+    h.set_input("技能目录或 ZIP 压缩包路径", &fixtures.skill_dir);
+    h.click("检查技能包");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 1 && h.outputs()[0].contains("检查通过"),
+        "技能目录只读检查",
+    );
+    h.assert_output_contains("类型：目录");
+    h.assert_output_contains("Skill 名称：demo-skill");
+    assert!(!h.all_text().contains("UI_FIXTURE_SECRET"));
+    h.assert_no_alert();
+    h.click("复制检查结果");
+    assert!(h.clipboard.as_deref().is_some_and(|text| text.contains("检查通过")));
+    h.pass("skill-check", "合成技能目录检查通过，不读取 .env 内容");
+
+    h.set_input(&fixtures.skill_dir, &fixtures.skill_zip);
+    h.click("检查技能包");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 1 && h.outputs()[0].contains("检查未通过"),
+        "技能 ZIP 恶意路径拒绝",
+    );
+    h.assert_output_contains("路径穿越");
+    h.pass("skill-check", "含 ../ 路径穿越的 ZIP 被拒绝");
+}
+
+#[test]
+#[ignore = "生成 target/verification/phase13/tools-safety-{light,dark}.png 离屏截图"]
+fn tools_safety_snapshot() {
+    let fixtures = safety_fixtures("snapshot");
+    let mut h = Harness::new("mcp-config");
+    h.set_input("MCP 配置 JSON 文件路径", &fixtures.mcp_valid);
+    h.click("校验并预览");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 2 && h.outputs()[0].contains("校验通过"),
+        "MCP 截图数据准备",
+    );
+    h.app.key = "skill-check".into();
+    h.frame();
+    h.set_input("技能目录或 ZIP 压缩包路径", &fixtures.skill_dir);
+    h.click("检查技能包");
+    wait_for_ui(
+        &mut h,
+        |h| h.outputs().len() == 1 && h.outputs()[0].contains("检查通过"),
+        "技能截图数据准备",
+    );
+    struct SafetySnapshotApp {
+        wb: Workbench,
+    }
+    impl App for SafetySnapshotApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().w(760).h_fill().p(16).gap(24).children(|ui| {
+                self.wb.ui(ui, "mcp-config");
+                self.wb.ui(ui, "skill-check");
+            });
+        }
+    }
+    let mut app = SafetySnapshotApp { wb: std::mem::take(&mut h.app.wb) };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("仓库根目录")
+        .join("target/verification/phase13");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, mut theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut target = Offscreen::new(800.0, 1280.0, 1.0).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let snap = target.snapshot();
+        let rgba: Vec<u8> = snap
+            .pixels
+            .iter()
+            .flat_map(|pixel| {
+                let [a, r, g, b] = pixel.to_be_bytes();
+                [r, g, b, a]
+            })
+            .collect();
+        let path = dir.join(format!("tools-safety-{name}.png"));
+        std::fs::write(&path, cpui_render::png::encode(snap.width, snap.height, &rgba)).unwrap();
+        println!("截图已写入 {}", path.display());
+    }
+}
+
 #[test]
 fn ui_verified_keys_cover_full_catalog() {
     let catalog: Vec<&str> = TOOLS.iter().map(|(key, _, _)| *key).collect();
@@ -2098,7 +2357,7 @@ fn ui_verified_keys_cover_full_catalog() {
             "界面驱动用例里的 {key} 不在 TOOLS 目录中"
         );
     }
-    assert_eq!(catalog.len(), 48);
+    assert_eq!(catalog.len(), 50);
     log_line(&format!(
         "[UI-COVERAGE] catalog={} verified_keys={} all_matched=true\n",
         catalog.len(),

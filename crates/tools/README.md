@@ -4,7 +4,7 @@
 
 ## 公开接口
 
-- `pub const TOOLS: &[(&str, &str, &str)]`：`(key, 中文名称, 类别)`，前 43 项与参考实现 `catalog.ts` 的 `toolCatalog` 一一对应且顺序一致，最后追加 `curl`、`excel` 两项 Python 版独有工具。
+- `pub const TOOLS: &[(&str, &str, &str)]`：`(key, 中文名称, 类别)`，前 43 项与参考实现 `catalog.ts` 的 `toolCatalog` 一一对应且顺序一致；之后包含 cURL、表格转换、日常应用与 MCP/技能安全检查工具。
 - `pub struct Workbench`（`Default`）：跨帧复用全部工具状态。
 - `pub fn ui(&mut self, ui: &mut cpui::Ui<'_>, key: &str)`：只渲染指定工具主体；父级提供宽度最小约 760、高度自适应的纵向滚动容器与导航 / 收藏 / 最近使用。
 - `pub fn review(&self, key: &str) -> Option<String>`：非敏感工具生成 AI 复核草稿；敏感工具（`mask`、`jwt`、`hmac`、`crypto`、`rsa`、`password`、`curl`、`websocket`）返回 `None`。
@@ -22,6 +22,7 @@
 | `media_tools.rs` | qrcode、img-base64、websocket |
 | `command_tools.rs` | git、docker、docker-service、docker-swarm、nginx |
 | `curl_tool.rs` | curl（Python 版 `tools_m13_utils.js` 移植） |
+| `safety_tools.rs` | mcp-config、skill-check（只读校验与预览） |
 | `util.rs` / `ui_kit.rs` | 通用编解码、日期换算与 CPUI 界面公共构件 |
 
 ## 非阻塞约束
@@ -44,6 +45,8 @@
    - `curl` `-F` 只切换 POST 方法；参考实现同样只记录 `formData` 而不重建 multipart 表单，二者输出一致。
 5. **表格（excel）**：文本表格 / CSV / TSV 与 JSON 互转，接通 Python 版 `tools_m31_utils.js` 的列类型转换（界面按列顺序填 `number,boolean` 等，留空按字符串）；原版 Python 与 Web 都没有实现 `.xlsx` 解析（Python 的 `DEVELOPMENT_PLAN.md` 仅把它列为未完成规划项，依赖里也没有 SheetJS / openpyxl），这里同样不引入二进制表格库。
 6. **未核对到原版实现的功能**：两个参考项目源码中都不存在 bcrypt 实现（搜索命中的是 `webcrypto` 子串），因此未加入；`PASSWORD_ALPHABET` 固定为参考实现的字符集。
+
+- **MCP 与技能安全检查**：`mcp-config` 只读读取 MCP 配置，校验并预览 Pi、Claude Code、Codex 的转换结果，不写 Agent 配置；`skill-check` 检查目录或 ZIP 内容，不执行技能脚本。
 
 ## 验证
 
