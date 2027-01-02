@@ -35,6 +35,7 @@ impl Totals {
         )
     }
 }
+const RECENT_LIMIT: usize = 5;
 fn csv_cell(s: &str) -> String {
     let prefix = if s.trim_start().starts_with(['=', '+', '-', '@']) {
         "'"
@@ -61,6 +62,26 @@ fn save_csv(path: &str, body: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 impl Data {
+    /// 流水倒序键：日期、时间、原始下标降序，排序与最近五笔共用一套规则。
+    fn record_key(&self, i: usize) -> (&str, &str, usize) {
+        let r = &self.records[i];
+        (r.date.as_str(), r.time.as_str(), i)
+    }
+    /// 按 `record_key` 倒序在固定大小缓冲中保留最近记录索引，不整表排序。
+    fn keep_recent(&self, recent: &mut Vec<usize>, i: usize) {
+        let cur = self.record_key(i);
+        if recent.len() == RECENT_LIMIT && cur <= self.record_key(recent[RECENT_LIMIT - 1]) {
+            return;
+        }
+        let pos = recent
+            .iter()
+            .position(|&j| self.record_key(j) < cur)
+            .unwrap_or(recent.len());
+        if recent.len() == RECENT_LIMIT {
+            recent.pop();
+        }
+        recent.insert(pos, i);
+    }
     fn sorted(&self, book: &str, report: &Report) -> Result<Vec<usize>, String> {
         let (start, end) = (report.start.trim(), report.end.trim());
         if !start.is_empty() {
@@ -90,10 +111,7 @@ impl Data {
             })
             .map(|(i, _)| i)
             .collect();
-        rows.sort_unstable_by_key(|&i| {
-            let r = &self.records[i];
-            std::cmp::Reverse((&r.date, &r.time, i))
-        });
+        rows.sort_unstable_by_key(|&i| std::cmp::Reverse(self.record_key(i)));
         Ok(rows)
     }
     fn details_csv(&self, ids: &[usize]) -> String {
@@ -164,10 +182,15 @@ impl Ledger {
     pub(super) fn overview(&mut self, ui: &mut Ui<'_>) {
         let today = Local::now().date_naive().to_string();
         let mut sum = Totals::default();
-        for r in &self.data.records {
-            if r.book == self.book && r.date[..7] == today[..7] {
+        let mut recent: Vec<usize> = Vec::with_capacity(RECENT_LIMIT);
+        for (i, r) in self.data.records.iter().enumerate() {
+            if r.book != self.book {
+                continue;
+            }
+            if r.date[..7] == today[..7] {
                 sum.add(r);
             }
+            self.data.keep_recent(&mut recent, i);
         }
         // 收支概览面板：本月三项指标 + 资产概览 + 预算进度（用细分隔线串联，不叠卡）。
         crate::desktop::panel(ui).children(|ui| {
@@ -222,21 +245,17 @@ impl Ledger {
             }
         });
         self.assets(ui);
-        let rows = self
-            .data
-            .sorted(&self.book, &Report::default())
-            .unwrap_or_default();
         // 最近五笔明细独立成板，行间细分隔线区分。
         crate::desktop::panel(ui).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text("最近五笔").font_semibold();
                 ui.spacer();
-                if !rows.is_empty() && ui.button("全部账单").ghost().small().clicked() {
+                if !recent.is_empty() && ui.button("全部账单").ghost().small().clicked() {
                     self.page = 2;
                     self.notice.clear();
                 }
             });
-            self.list_rows(ui, &rows[..rows.len().min(5)]);
+            self.list_rows(ui, &recent);
         });
     }
     /// 在面板内部渲染流水明细行，左列分类/日期/备注，右列金额与编辑入口，行间用细分隔线区隔。
@@ -562,5 +581,37 @@ impl Ledger {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(book: &str, date: &str, time: &str) -> Record {
+        Record {
+            book: book.into(),
+            account: CASH.into(),
+            category: "餐饮".into(),
+            income: false,
+            amount: 100,
+            date: date.into(),
+            time: time.into(),
+            note: String::new(),
+            tags: Vec::new(),
+        }
+    }
+    #[test]
+    fn keep_recent_matches_sorted_records() {
+        let mut data = Data::default();
+        data.records = (1..=7)
+            .map(|d| record(DEFAULT, &format!("2024-01-0{d}"), "08:00"))
+            .collect();
+        let sorted = data.sorted(DEFAULT, &Report::default()).unwrap();
+        let mut recent = Vec::with_capacity(RECENT_LIMIT);
+        for i in 0..data.records.len() {
+            data.keep_recent(&mut recent, i);
+        }
+        assert_eq!(recent, sorted[..RECENT_LIMIT]);
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use cpui::{Color, Shortcut};
+use cpui::Color;
 
 const PAGES: [(Page, &str); 9] = [
     (Page::List, "列表"),
@@ -72,7 +72,7 @@ impl Filter {
                     .placeholder("搜索标题或描述")
                     .w_fill()
                     .response();
-                if ui.shortcut_pressed(Shortcut::command('/')) {
+                if ui.shortcut_pressed(crate::desktop::configured_shortcut("tasks.search")) {
                     ui.focus(&search);
                 }
                 ui.select(&mut self.tag, &labels)
@@ -113,6 +113,31 @@ fn categories(data: &Document) -> Vec<(u64, String)> {
 }
 fn overdue(t: &Task, today: &str) -> bool {
     !t.due.is_empty() && t.due.as_str() < today && t.status != Status::Completed
+}
+/// 当前月的 42 格日历（周一起始），日期字符串保持 `NaiveDate::to_string` 原样，供计数与 aria 复用。
+fn calendar_cells(day: NaiveDate) -> Vec<(NaiveDate, String)> {
+    let first = day.with_day(1).unwrap();
+    let start = first - Days::new(first.weekday().num_days_from_monday().into());
+    (0..42)
+        .map(|offset| {
+            let d = start + Days::new(offset);
+            (d, d.to_string())
+        })
+        .collect()
+}
+/// 只统计命中当前 42 格的任务：任务 `due` 与格子日期原始字符串相等才计数，不为历史日期建表。
+fn calendar_counts<'a>(
+    cells: &'a [(NaiveDate, String)],
+    tasks: &[Task],
+    visible: &[usize],
+) -> BTreeMap<&'a str, usize> {
+    let mut counts: BTreeMap<_, _> = cells.iter().map(|(_, key)| (key.as_str(), 0)).collect();
+    for &i in visible {
+        if let Some(count) = counts.get_mut(tasks[i].due.as_str()) {
+            *count += 1;
+        }
+    }
+    counts
 }
 pub(super) fn blank_category() -> Category {
     Category {
@@ -335,15 +360,18 @@ impl Tasks {
             return;
         }
         if inline_tabs { ui.tabs(&mut self.page, &PAGES).line().aria_label("待办视图"); }
-        for (key, (page, _)) in ['1', '2', '3', '4'].into_iter().zip(PAGES) {
-            if ui.shortcut_pressed(Shortcut::command(key)) {
+        for (id, (page, _)) in ["tasks.page1", "tasks.page2", "tasks.page3", "tasks.page4"]
+            .into_iter()
+            .zip(PAGES)
+        {
+            if ui.shortcut_pressed(crate::desktop::configured_shortcut(id)) {
                 self.page = page;
             }
         }
-        if ui.shortcut_pressed(Shortcut::command('b')) {
+        if ui.shortcut_pressed(crate::desktop::configured_shortcut("tasks.today")) {
             self.page = Page::Today;
         }
-        if ui.shortcut_pressed(Shortcut::command('n')) {
+        if ui.shortcut_pressed(crate::desktop::configured_shortcut("tasks.new")) {
             self.new_task(today);
             return;
         }
@@ -773,12 +801,9 @@ impl Tasks {
                     }
                 });
             ui.separator();
-            let first = self.day.with_day(1).unwrap();
-            let start = first - Days::new(first.weekday().num_days_from_monday().into());
-            let mut counts = BTreeMap::new();
-            for &i in visible {
-                *counts.entry(self.data.tasks[i].due.as_str()).or_insert(0) += 1;
-            }
+            let cells = calendar_cells(self.day);
+            let month = self.day.month();
+            let counts = calendar_counts(&cells, &self.data.tasks, visible);
             ui.row().w_fill().gap(4).children(|ui| {
                 for day in ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] {
                     ui.text(day).w_fill().text_sm().muted();
@@ -787,21 +812,22 @@ impl Tasks {
             for week in 0..6 {
                 ui.row().w_fill().gap(4).children(|ui| {
                     for day in 0..7 {
-                        let d = start + Days::new(week * 7 + day);
+                        let (d, key) = &cells[week * 7 + day];
                         let mut label = d.day().to_string();
-                        if let Some(n) = counts.get(d.to_string().as_str()) {
+                        let n = counts[key.as_str()];
+                        if n > 0 {
                             label.push_str(&format!(" · {n}"));
                         }
-                        let button = ui.button(label).small().w_fill().aria_label(d.to_string());
-                        let button = if d == self.day {
+                        let button = ui.button(label).small().w_fill().aria_label(key.as_str());
+                        let button = if *d == self.day {
                             button.primary()
-                        } else if d.month() != first.month() {
+                        } else if d.month() != month {
                             button.ghost()
                         } else {
                             button.outline()
                         };
                         if button.clicked() {
-                            self.day = d;
+                            self.day = *d;
                         }
                     }
                 });
@@ -928,7 +954,16 @@ impl Tasks {
                 self.filter.category = None;
             }
         }
-        ui.text("快捷键：⌘ / Ctrl + N 新建，1–4 切换视图，B 今日，/ 搜索")
+        ui.text(format!(
+            "快捷键：{} 新建 · 视图 {}/{}/{}/{} · {} 今日 · {} 搜索",
+            crate::desktop::configured_shortcut("tasks.new"),
+            crate::desktop::configured_shortcut("tasks.page1"),
+            crate::desktop::configured_shortcut("tasks.page2"),
+            crate::desktop::configured_shortcut("tasks.page3"),
+            crate::desktop::configured_shortcut("tasks.page4"),
+            crate::desktop::configured_shortcut("tasks.today"),
+            crate::desktop::configured_shortcut("tasks.search"),
+        ))
             .text_sm()
             .muted();
     }
@@ -939,4 +974,42 @@ enum Action {
     Move(usize, u8),
     Swap(usize, usize),
     Focus(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn due_task(due: &str) -> Task {
+        Task {
+            title: due.into(),
+            due: due.into(),
+            ..Task::new()
+        }
+    }
+    #[test]
+    fn calendar_counts_match_raw_due_strings_only_in_visible_cells() {
+        let tasks = [
+            due_task("2024-02-29"),
+            due_task("2024-03-05"),
+            due_task("2024-03-05"),
+            due_task(""),
+            due_task("2024-3-5"),
+            due_task("2024-04-08"),
+        ];
+        let cells = calendar_cells("2024-03-01".parse().unwrap());
+        let visible: Vec<_> = (0..tasks.len()).collect();
+        let counts = calendar_counts(&cells, &tasks, &visible);
+        let mut original = BTreeMap::new();
+        for &i in &visible {
+            *original.entry(tasks[i].due.as_str()).or_insert(0usize) += 1;
+        }
+        for (_, key) in &cells {
+            assert_eq!(
+                counts[key.as_str()],
+                original.get(key.as_str()).copied().unwrap_or(0)
+            );
+        }
+        assert_eq!(counts.get("2024-04-08"), None);
+    }
 }
